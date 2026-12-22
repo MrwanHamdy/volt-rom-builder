@@ -1,21 +1,26 @@
 name: Build VOLT Super Ultra Go (vayu)
 
-# يدوي فقط: لا يشتغل إلا لما مارو يضغط Run workflow بنفسه
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+env:
+  TEMP_RELEASE_TAG: volt-temp-out
+
 jobs:
-  build:
+  build-part1:
     runs-on: ubuntu-22.04
-    timeout-minutes: 350
+    timeout-minutes: 360
+    outputs:
+      finished: ${{ steps.check.outputs.finished }}
+      resumable: ${{ steps.check.outputs.resumable }}
     steps:
       - name: Checkout volt patch repo
         uses: actions/checkout@v4
         with:
           path: volt-repo
-
-      # دمج مساحة القرص الأساسي والمؤقت في وحدة واحدة
-      # وحذف البرامج الضخمة غير المستخدمة (.NET / Android SDK / Haskell / CodeQL / Docker)
       - name: Maximize build disk space
         uses: easimon/maximize-build-space@master
         with:
@@ -27,98 +32,237 @@ jobs:
           remove-haskell: 'true'
           remove-codeql: 'true'
           remove-docker-images: 'true'
-
       - name: Show disk and memory
         run: |
           df -h
           free -h
           nproc
-
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            bc bison build-essential curl flex g++-multilib gcc-multilib \
-            git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
-            lib32z1-dev liblz4-tool libncurses5-dev libsdl1.2-dev libssl-dev \
-            libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools \
-            xsltproc zip zlib1g-dev python3 python-is-python3
-          git config --global user.email "volt@local"
-          git config --global user.name "VOLT"
-
+          sudo apt-get install -y bc bison build-essential ccache curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 openjdk-11-jdk
+          git config --global user.email "volt@build.local"
+          git config --global user.name "VOLT Builder"
+          git config --global color.ui false
       - name: Install repo tool
         run: |
           mkdir -p ~/bin
-          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/bin/repo
           chmod a+x ~/bin/repo
-          echo "$HOME/bin" >> "$GITHUB_PATH"
-
-      # تنزيل فرع lineage-18.1 فقط، من غير تاريخ Git
-      - name: Repo init (shallow, lineage-18.1)
+          echo "$HOME/bin" >> $GITHUB_PATH
+      - name: Init LineageOS 18.1 and add local manifests
         run: |
           mkdir -p volt-src
           cd volt-src
-          repo init -u https://github.com/LineageOS/android.git \
-            -b lineage-18.1 --depth=1
+          repo init -u https://github.com/LineageOS/android.git -b lineage-18.1 --depth=1 --git-lfs
+          mkdir -p ../volt-patches-tmp
+          tar -xJf ../volt-repo/volt-patches.tar.xz -C ../volt-patches-tmp
           mkdir -p .repo/local_manifests
-          cp ../volt-repo/volt/manifests/*.xml .repo/local_manifests/
-          ls -la .repo/local_manifests/
-
-      - name: Repo sync (current branch only, no tags)
+          cp ../volt-patches-tmp/.repo/local_manifests/*.xml .repo/local_manifests/
+          rm -rf ../volt-patches-tmp
+          ls -l .repo/local_manifests/
+      - name: Sync sources
+        working-directory: volt-src
         run: |
-          cd volt-src
-          repo sync -c --no-tags --no-clone-bundle --optimized-fetch \
-            --force-sync -j"$(nproc)"
-          df -h .
-
-      # حذف تاريخ Git بعد فك الملفات: يوفر مساحة كبيرة قبل البناء
-      - name: Free space after sync
+          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j$(nproc --all)
+          df -h
+      - name: Free space before build
+        working-directory: volt-src
         run: |
-          cd volt-src
-          rm -rf .repo/project-objects
-          df -h .
-
-      # تطبيق تعديلات VOLT كلها من ملف واحد
-      - name: Apply VOLT patch
+          rm -rf .repo/project-objects .repo/projects
+          df -h
+      - name: Extract VOLT patches and binaries
+        working-directory: volt-src
         run: |
-          cd volt-src
-          git apply --stat ../volt-repo/volt/volt.patch
-          git apply ../volt-repo/volt/volt.patch
-          echo "patch applied OK"
-
-      - name: Build ROM
+          tar -xJf ../volt-repo/volt-patches.tar.xz
+          tar -xJf ../volt-repo/volt-binaries.tar.xz
+          ls device/xiaomi/vayu/ | head -30
+          ls vendor/xiaomi/vayu/proprietary/ 2>/dev/null | head -5 || echo "vendor path check"
+          ls kernel/xiaomi/vayu/ 2>/dev/null | head -5 || ls kernel/xiaomi/ 2>/dev/null | head
+      - name: Build VOLT (part 1, max 4h30m)
+        id: build
+        timeout-minutes: 270
+        continue-on-error: true
+        working-directory: volt-src
+        env:
+          USE_CCACHE: '1'
+          CCACHE_DIR: /home/runner/.ccache
+          CCACHE_EXEC: /usr/bin/ccache
         run: |
-          cd volt-src
-          export GOGC=30
-          export GOMEMLIMIT=12000MiB
-          export _JAVA_OPTIONS="-Xmx4096m"
-          export USE_CCACHE=0
+          set -o pipefail
+          ccache -M 10G || true
+          export CCACHE_DIR=/home/runner/.ccache
+          export USE_CCACHE=1
           source build/envsetup.sh
           lunch lineage_vayu-userdebug
-          m bacon -j"$(nproc)" 2>&1 | tee ../build.log
-          df -h .
-
-      - name: Collect ROM zip
-        if: success()
+          m bacon -j$(nproc --all) 2>&1 | tee ../build-part1.log
+      - name: Check whether the ROM finished
+        id: check
+        if: always() && steps.build.outcome != 'skipped'
         run: |
-          ls -lh volt-src/out/target/product/vayu/lineage-*.zip
-          md5sum volt-src/out/target/product/vayu/lineage-*.zip | tee volt-src/out/target/product/vayu/md5.txt
-
+          if ls volt-src/out/target/product/vayu/lineage-*.zip >/dev/null 2>&1; then
+            echo "finished=true" >> $GITHUB_OUTPUT
+            echo "resumable=false" >> $GITHUB_OUTPUT
+          elif [ -d volt-src/out ]; then
+            echo "finished=false" >> $GITHUB_OUTPUT
+            echo "resumable=true" >> $GITHUB_OUTPUT
+          else
+            echo "finished=false" >> $GITHUB_OUTPUT
+            echo "resumable=false" >> $GITHUB_OUTPUT
+          fi
+          df -h
+          du -sh volt-src/out 2>/dev/null || true
+      - name: Save out to temporary release (1900M parts)
+        if: always() && steps.check.outputs.finished != 'true' && steps.check.outputs.resumable == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p volt-out-parts
+          tar -C volt-src -cf - out | split -b 1900M -d -a 3 - volt-out-parts/volt-out.tar.part-
+          ls -lh volt-out-parts/
+          gh release delete "$TEMP_RELEASE_TAG" --yes --cleanup-tag || true
+          gh release create "$TEMP_RELEASE_TAG" volt-out-parts/volt-out.tar.part-* --title "Temporary VOLT build state" --notes "Intermediate out from build part 1, split into 1900M parts. Deleted automatically after part 2 uploads the ROM." --prerelease
+      - name: Collect ROM
+        if: steps.check.outputs.finished == 'true'
+        run: |
+          mkdir -p rom-out
+          cp volt-src/out/target/product/vayu/lineage-*.zip rom-out/ 2>/dev/null || true
+          rm -f rom-out/*ota*.zip
+          ls -lh rom-out/
       - name: Upload ROM artifact
-        if: success()
+        if: steps.check.outputs.finished == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: VOLT-Super-Ultra-Go-vayu
-          path: |
-            volt-src/out/target/product/vayu/lineage-*.zip
-            volt-src/out/target/product/vayu/md5.txt
-          retention-days: 3
-          compression-level: 0
-
-      - name: Upload build log on failure
-        if: failure()
+          name: VOLT-vayu-ROM
+          path: rom-out/
+          retention-days: 7
+      - name: Upload build log
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
-          path: build.log
-          retention-days: 3
+          name: build-log-part1
+          path: build-part1.log
+          if-no-files-found: ignore
+          retention-days: 7
+  build-part2:
+    needs: build-part1
+    if: needs.build-part1.outputs.resumable == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout volt patch repo
+        uses: actions/checkout@v4
+        with:
+          path: volt-repo
+      - name: Maximize build disk space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 512
+          temp-reserve-mb: 512
+          swap-size-mb: 4096
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+      - name: Show disk and memory
+        run: |
+          df -h
+          free -h
+          nproc
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 openjdk-11-jdk
+          git config --global user.email "volt@build.local"
+          git config --global user.name "VOLT Builder"
+          git config --global color.ui false
+      - name: Install repo tool
+        run: |
+          mkdir -p ~/bin
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> $GITHUB_PATH
+      - name: Init LineageOS 18.1 and add local manifests
+        run: |
+          mkdir -p volt-src
+          cd volt-src
+          repo init -u https://github.com/LineageOS/android.git -b lineage-18.1 --depth=1 --git-lfs
+          mkdir -p ../volt-patches-tmp
+          tar -xJf ../volt-repo/volt-patches.tar.xz -C ../volt-patches-tmp
+          mkdir -p .repo/local_manifests
+          cp ../volt-patches-tmp/.repo/local_manifests/*.xml .repo/local_manifests/
+          rm -rf ../volt-patches-tmp
+          ls -l .repo/local_manifests/
+      - name: Sync sources
+        working-directory: volt-src
+        run: |
+          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j$(nproc --all)
+          df -h
+      - name: Free space before build
+        working-directory: volt-src
+        run: |
+          rm -rf .repo/project-objects .repo/projects
+          df -h
+      - name: Extract VOLT patches and binaries
+        working-directory: volt-src
+        run: |
+          tar -xJf ../volt-repo/volt-patches.tar.xz
+          tar -xJf ../volt-repo/volt-binaries.tar.xz
+          ls device/xiaomi/vayu/ | head -30
+          ls vendor/xiaomi/vayu/proprietary/ 2>/dev/null | head -5 || echo "vendor path check"
+          ls kernel/xiaomi/vayu/ 2>/dev/null | head -5 || ls kernel/xiaomi/ 2>/dev/null | head
+      - name: Restore out from temporary release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p volt-out-parts
+          gh release download "$TEMP_RELEASE_TAG" --pattern 'volt-out.tar.part-*' --dir volt-out-parts
+          ls -lh volt-out-parts/
+          cat volt-out-parts/volt-out.tar.part-* | tar -xf - -C volt-src
+          rm -rf volt-out-parts
+          du -sh volt-src/out
+          df -h
+      - name: Build VOLT (part 2, resume)
+        working-directory: volt-src
+        env:
+          USE_CCACHE: '1'
+          CCACHE_DIR: /home/runner/.ccache
+          CCACHE_EXEC: /usr/bin/ccache
+        run: |
+          set -o pipefail
+          ccache -M 10G || true
+          export CCACHE_DIR=/home/runner/.ccache
+          export USE_CCACHE=1
+          source build/envsetup.sh
+          lunch lineage_vayu-userdebug
+          m bacon -j$(nproc --all) 2>&1 | tee ../build-part2.log
+      - name: Collect ROM
+        run: |
+          mkdir -p rom-out
+          cp volt-src/out/target/product/vayu/lineage-*.zip rom-out/
+          rm -f rom-out/*ota*.zip
+          ls -lh rom-out/
+          test -n "$(ls rom-out/*.zip 2>/dev/null)"
+      - name: Upload ROM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VOLT-vayu-ROM
+          path: rom-out/
+          retention-days: 7
+      - name: Delete temporary release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete "$TEMP_RELEASE_TAG" --yes --cleanup-tag
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-part2
+          path: build-part2.log
+          if-no-files-found: ignore
+          retention-days: 7
