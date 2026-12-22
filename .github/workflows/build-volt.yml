@@ -17,27 +17,32 @@ jobs:
       finished: ${{ steps.check.outputs.finished }}
       resumable: ${{ steps.check.outputs.resumable }}
     steps:
-      - name: Maximize build disk space
-        continue-on-error: true
-        uses: easimon/maximize-build-space@master
+      - name: Free disk space
+        uses: endersonmenezes/free-disk-space@v4
         with:
-          root-reserve-mb: 512
-          temp-reserve-mb: 512
-          swap-size-mb: 4096
-          remove-dotnet: 'true'
-          remove-android: 'true'
-          remove-haskell: 'true'
-          remove-codeql: 'true'
-          remove-docker-images: 'true'
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+          remove_packages: "azure-cli google-cloud-cli microsoft-edge-stable google-chrome-stable firefox postgresql* temurin-* *llvm* mysql* dotnet-sdk-*"
+          remove_packages_one_command: true
+          remove_folders: "/usr/share/swift /usr/share/miniconda /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/share/powershell /usr/local/jenkins /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/gradle"
+          testing: false
+      - name: Create 4GB swap
+        run: |
+          sudo fallocate -l 4G /swapfile-volt || sudo dd if=/dev/zero of=/swapfile-volt bs=1M count=4096
+          sudo chmod 600 /swapfile-volt
+          sudo mkswap /swapfile-volt
+          sudo swapon /swapfile-volt
+          free -h
+          df -h
       - name: Checkout volt patch repo
         uses: actions/checkout@v4
         with:
           path: volt-repo
-      - name: Free disk space manually
+      - name: Show disk and memory
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/.ghcup /opt/microsoft /usr/local/share/chromium || true
-          sudo docker system prune -af || true
-          sudo apt-get clean || true
           df -h
           free -h
           nproc
@@ -155,27 +160,32 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 360
     steps:
-      - name: Maximize build disk space
-        continue-on-error: true
-        uses: easimon/maximize-build-space@master
+      - name: Free disk space
+        uses: endersonmenezes/free-disk-space@v4
         with:
-          root-reserve-mb: 512
-          temp-reserve-mb: 512
-          swap-size-mb: 4096
-          remove-dotnet: 'true'
-          remove-android: 'true'
-          remove-haskell: 'true'
-          remove-codeql: 'true'
-          remove-docker-images: 'true'
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+          remove_packages: "azure-cli google-cloud-cli microsoft-edge-stable google-chrome-stable firefox postgresql* temurin-* *llvm* mysql* dotnet-sdk-*"
+          remove_packages_one_command: true
+          remove_folders: "/usr/share/swift /usr/share/miniconda /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/share/powershell /usr/local/jenkins /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/gradle"
+          testing: false
+      - name: Create 4GB swap
+        run: |
+          sudo fallocate -l 4G /swapfile-volt || sudo dd if=/dev/zero of=/swapfile-volt bs=1M count=4096
+          sudo chmod 600 /swapfile-volt
+          sudo mkswap /swapfile-volt
+          sudo swapon /swapfile-volt
+          free -h
+          df -h
       - name: Checkout volt patch repo
         uses: actions/checkout@v4
         with:
           path: volt-repo
-      - name: Free disk space manually
+      - name: Show disk and memory
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/.ghcup /opt/microsoft /usr/local/share/chromium || true
-          sudo docker system prune -af || true
-          sudo apt-get clean || true
           df -h
           free -h
           nproc
