@@ -1,0 +1,302 @@
+name: Build VOLT ArrowOS 11 Go (vayu)
+
+# يدوي فقط. عند الرفع يتحط في .github/workflows/build-volt-arrow.yml
+# والأرشيفان volt-arrow-patches.tar.xz وvolt-arrow-binaries.tar.xz في جذر المستودع.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  TEMP_RELEASE_TAG: volt-arrow-temp-out
+
+jobs:
+  build-part1:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    outputs:
+      resumable: ${{ steps.check.outputs.resumable }}
+      finished: ${{ steps.check.outputs.finished }}
+    steps:
+      - name: Free disk space
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+          remove_packages: "azure-cli google-cloud-sdk microsoft-edge-stable google-chrome-stable firefox postgresql* temurin-* *llvm* mysql* dotnet-sdk-*"
+          remove_packages_one_command: true
+          remove_folders: "/usr/share/swift /usr/share/miniconda /usr/share/az* /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/share/powershell /usr/local/julia /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/gradle"
+
+      - name: Create 4GB swap
+        run: |
+          sudo fallocate -l 4G /swapfile-volt
+          sudo chmod 600 /swapfile-volt
+          sudo mkswap /swapfile-volt
+          sudo swapon /swapfile-volt
+          free -h
+
+      - name: Checkout volt patch repo
+        uses: actions/checkout@v4
+
+      - name: Show disk and memory
+        run: |
+          df -h
+          free -h
+          nproc
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential curl flex g++-multilib gcc-multilib \
+            git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
+            lib32z1-dev liblz4-tool libncurses5-dev libsdl1.2-dev libssl-dev \
+            libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools \
+            xsltproc zip zlib1g-dev python3 python-is-python3
+          git config --global user.email "volt@local"
+          git config --global user.name "VOLT"
+
+      - name: Install repo tool
+        run: |
+          mkdir -p ~/bin
+          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      # سورس ArrowOS 11 كامل، من غير تقليم
+      - name: Init ArrowOS 11 and add vayu local manifest only
+        run: |
+          mkdir -p volt-src
+          cd volt-src
+          repo init -u https://github.com/ArrowOS/android_manifest.git \
+            -b arrow-11.0 --depth=1
+          mkdir -p .repo/local_manifests
+          tar -xJf ../volt-arrow-patches.tar.xz -C /tmp/volt-patches .repo/local_manifests/vayu-arrow.xml
+          cp /tmp/volt-patches/.repo/local_manifests/vayu-arrow.xml .repo/local_manifests/
+          ls -la .repo/local_manifests/
+
+      - name: Sync sources
+        run: |
+          cd volt-src
+          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j"$(nproc --all)"
+          df -h
+
+      - name: Free space before build
+        run: |
+          cd volt-src
+          rm -rf .repo/project-objects
+          df -h .
+
+      - name: Extract VOLT Arrow patches and binaries
+        run: |
+          cd volt-src
+          tar -xJf ../volt-arrow-patches.tar.xz
+          tar -xJf ../volt-arrow-binaries.tar.xz
+          ls device/xiaomi/vayu/arrow_vayu.mk device/xiaomi/vayu/voltx5/
+
+      # الاستكمال فقط لو timeout رجع 124 (4 ساعات ونص كاملة)
+      - name: Build VOLT Arrow (part 1, max 4h30m)
+        id: build
+        continue-on-error: true
+        run: |
+          cd volt-src
+          export GOGC=30
+          export GOMEMLIMIT=12000MiB
+          export _JAVA_OPTIONS="-Xmx4096m"
+          export USE_CCACHE=0
+          source build/envsetup.sh
+          lunch arrow_vayu-userdebug
+          set +e
+          timeout --signal=TERM 16200 m bacon -j"$(nproc --all)" 2>&1 | tee ../build.log
+          echo "rc=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+          df -h .
+
+      - name: Check whether the ROM finished
+        id: check
+        run: |
+          RC="${{ steps.build.outputs.rc }}"
+          echo "build rc=$RC"
+          if ls volt-src/out/target/product/vayu/Arrow-*.zip >/dev/null 2>&1; then
+            echo "finished=true" >> "$GITHUB_OUTPUT"
+            echo "resumable=false" >> "$GITHUB_OUTPUT"
+          elif [ "$RC" = "124" ] && [ -d volt-src/out ]; then
+            echo "finished=false" >> "$GITHUB_OUTPUT"
+            echo "resumable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "finished=false" >> "$GITHUB_OUTPUT"
+            echo "resumable=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fail unless finished or timeout-resumable
+        if: steps.check.outputs.finished != 'true' && steps.check.outputs.resumable != 'true'
+        run: |
+          echo "Build failed with rc=${{ steps.build.outputs.rc }} (not 124); not resuming."
+          tail -50 build.log || true
+          exit 1
+
+      - name: Save out to temporary release (1900M parts)
+        if: steps.check.outputs.resumable == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd volt-src
+          tar -cf - out | split -b 1900M - ../out-part-
+          cd ..
+          gh release delete "$TEMP_RELEASE_TAG" --yes --cleanup-tag || true
+          gh release create "$TEMP_RELEASE_TAG" out-part-* \
+            --title "VOLT Arrow temp out" --notes "checkpoint" --prerelease
+
+      - name: Collect ROM
+        if: steps.check.outputs.finished == 'true'
+        run: |
+          ls -lh volt-src/out/target/product/vayu/Arrow-*.zip
+          md5sum volt-src/out/target/product/vayu/Arrow-*.zip | tee volt-src/out/target/product/vayu/md5.txt
+
+      - name: Upload ROM artifact
+        if: steps.check.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: VOLT-Arrow-vayu-ROM
+          path: |
+            volt-src/out/target/product/vayu/Arrow-*.zip
+            volt-src/out/target/product/vayu/md5.txt
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-part1
+          path: build.log
+          retention-days: 3
+
+  build-part2:
+    needs: build-part1
+    if: needs.build-part1.outputs.resumable == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+          remove_packages: "azure-cli google-cloud-sdk microsoft-edge-stable google-chrome-stable firefox postgresql* temurin-* *llvm* mysql* dotnet-sdk-*"
+          remove_packages_one_command: true
+          remove_folders: "/usr/share/swift /usr/share/miniconda /usr/share/az* /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/share/powershell /usr/local/julia /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/gradle"
+
+      - name: Create 4GB swap
+        run: |
+          sudo fallocate -l 4G /swapfile-volt
+          sudo chmod 600 /swapfile-volt
+          sudo mkswap /swapfile-volt
+          sudo swapon /swapfile-volt
+          free -h
+
+      - name: Checkout volt patch repo
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential curl flex g++-multilib gcc-multilib \
+            git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
+            lib32z1-dev liblz4-tool libncurses5-dev libsdl1.2-dev libssl-dev \
+            libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools \
+            xsltproc zip zlib1g-dev python3 python-is-python3
+          git config --global user.email "volt@local"
+          git config --global user.name "VOLT"
+
+      - name: Install repo tool
+        run: |
+          mkdir -p ~/bin
+          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Init ArrowOS 11 and add vayu local manifest only
+        run: |
+          mkdir -p volt-src
+          cd volt-src
+          repo init -u https://github.com/ArrowOS/android_manifest.git \
+            -b arrow-11.0 --depth=1
+          mkdir -p .repo/local_manifests
+          tar -xJf ../volt-arrow-patches.tar.xz -C /tmp/volt-patches .repo/local_manifests/vayu-arrow.xml
+          cp /tmp/volt-patches/.repo/local_manifests/vayu-arrow.xml .repo/local_manifests/
+
+      - name: Sync sources
+        run: |
+          cd volt-src
+          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j"$(nproc --all)"
+          df -h
+
+      - name: Free space before build
+        run: |
+          cd volt-src
+          rm -rf .repo/project-objects
+          df -h .
+
+      - name: Extract VOLT Arrow patches and binaries
+        run: |
+          cd volt-src
+          tar -xJf ../volt-arrow-patches.tar.xz
+          tar -xJf ../volt-arrow-binaries.tar.xz
+
+      - name: Restore out from temporary release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/out-parts
+          gh release download "$TEMP_RELEASE_TAG" --dir /tmp/out-parts
+          cat /tmp/out-parts/out-part-* | tar -xf - -C volt-src
+          df -h .
+
+      - name: Build VOLT Arrow (part 2, resume)
+        run: |
+          cd volt-src
+          export GOGC=30
+          export GOMEMLIMIT=12000MiB
+          export _JAVA_OPTIONS="-Xmx4096m"
+          export USE_CCACHE=0
+          source build/envsetup.sh
+          lunch arrow_vayu-userdebug
+          m bacon -j"$(nproc --all)" 2>&1 | tee ../build.log
+          df -h .
+
+      - name: Collect ROM
+        run: |
+          ls -lh volt-src/out/target/product/vayu/Arrow-*.zip
+          md5sum volt-src/out/target/product/vayu/Arrow-*.zip | tee volt-src/out/target/product/vayu/md5.txt
+
+      - name: Upload ROM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VOLT-Arrow-vayu-ROM
+          path: |
+            volt-src/out/target/product/vayu/Arrow-*.zip
+            volt-src/out/target/product/vayu/md5.txt
+          retention-days: 3
+          compression-level: 0
+
+      - name: Delete temporary release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete "$TEMP_RELEASE_TAG" --yes --cleanup-tag || true
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-part2
+          path: build.log
+          retention-days: 3
