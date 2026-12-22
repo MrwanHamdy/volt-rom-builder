@@ -75,7 +75,7 @@ jobs:
           repo init -u https://github.com/ArrowOS/android_manifest.git \
             -b arrow-11.0 --depth=1
           mkdir -p .repo/local_manifests
-          tar -xJf ../volt-arrow-patches.tar.xz -C /tmp/volt-patches .repo/local_manifests/vayu-arrow.xml
+          mkdir -p /tmp/volt-patches && tar -xJf ../volt-arrow-patches.tar.xz -C /tmp/volt-patches .repo/local_manifests/vayu-arrow.xml
           cp /tmp/volt-patches/.repo/local_manifests/vayu-arrow.xml .repo/local_manifests/
           ls -la .repo/local_manifests/
 
@@ -111,7 +111,7 @@ jobs:
           source build/envsetup.sh
           lunch arrow_vayu-userdebug
           set +e
-          timeout --signal=TERM 16200 m bacon -j"$(nproc --all)" 2>&1 | tee ../build.log
+          timeout --signal=TERM 16200 bash -c 'source build/envsetup.sh && lunch arrow_vayu-userdebug && m bacon -j"$(nproc --all)"' 2>&1 | tee ../build.log
           echo "rc=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
           df -h .
 
@@ -230,7 +230,7 @@ jobs:
           repo init -u https://github.com/ArrowOS/android_manifest.git \
             -b arrow-11.0 --depth=1
           mkdir -p .repo/local_manifests
-          tar -xJf ../volt-arrow-patches.tar.xz -C /tmp/volt-patches .repo/local_manifests/vayu-arrow.xml
+          mkdir -p /tmp/volt-patches && tar -xJf ../volt-arrow-patches.tar.xz -C /tmp/volt-patches .repo/local_manifests/vayu-arrow.xml
           cp /tmp/volt-patches/.repo/local_manifests/vayu-arrow.xml .repo/local_manifests/
 
       - name: Sync sources
