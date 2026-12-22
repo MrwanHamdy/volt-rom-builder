@@ -1,0 +1,124 @@
+name: Build VOLT Super Ultra Go (vayu)
+
+# يدوي فقط: لا يشتغل إلا لما مارو يضغط Run workflow بنفسه
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - name: Checkout volt patch repo
+        uses: actions/checkout@v4
+        with:
+          path: volt-repo
+
+      # دمج مساحة القرص الأساسي والمؤقت في وحدة واحدة
+      # وحذف البرامج الضخمة غير المستخدمة (.NET / Android SDK / Haskell / CodeQL / Docker)
+      - name: Maximize build disk space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 512
+          temp-reserve-mb: 512
+          swap-size-mb: 4096
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+
+      - name: Show disk and memory
+        run: |
+          df -h
+          free -h
+          nproc
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential curl flex g++-multilib gcc-multilib \
+            git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
+            lib32z1-dev liblz4-tool libncurses5-dev libsdl1.2-dev libssl-dev \
+            libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools \
+            xsltproc zip zlib1g-dev python3 python-is-python3
+          git config --global user.email "volt@local"
+          git config --global user.name "VOLT"
+
+      - name: Install repo tool
+        run: |
+          mkdir -p ~/bin
+          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      # تنزيل فرع lineage-18.1 فقط، من غير تاريخ Git
+      - name: Repo init (shallow, lineage-18.1)
+        run: |
+          mkdir -p volt-src
+          cd volt-src
+          repo init -u https://github.com/LineageOS/android.git \
+            -b lineage-18.1 --depth=1
+          mkdir -p .repo/local_manifests
+          cp ../volt-repo/volt/manifests/*.xml .repo/local_manifests/
+          ls -la .repo/local_manifests/
+
+      - name: Repo sync (current branch only, no tags)
+        run: |
+          cd volt-src
+          repo sync -c --no-tags --no-clone-bundle --optimized-fetch \
+            --force-sync -j"$(nproc)"
+          df -h .
+
+      # حذف تاريخ Git بعد فك الملفات: يوفر مساحة كبيرة قبل البناء
+      - name: Free space after sync
+        run: |
+          cd volt-src
+          rm -rf .repo/project-objects
+          df -h .
+
+      # تطبيق تعديلات VOLT كلها من ملف واحد
+      - name: Apply VOLT patch
+        run: |
+          cd volt-src
+          git apply --stat ../volt-repo/volt/volt.patch
+          git apply ../volt-repo/volt/volt.patch
+          echo "patch applied OK"
+
+      - name: Build ROM
+        run: |
+          cd volt-src
+          export GOGC=30
+          export GOMEMLIMIT=12000MiB
+          export _JAVA_OPTIONS="-Xmx4096m"
+          export USE_CCACHE=0
+          source build/envsetup.sh
+          lunch lineage_vayu-userdebug
+          m bacon -j"$(nproc)" 2>&1 | tee ../build.log
+          df -h .
+
+      - name: Collect ROM zip
+        if: success()
+        run: |
+          ls -lh volt-src/out/target/product/vayu/lineage-*.zip
+          md5sum volt-src/out/target/product/vayu/lineage-*.zip | tee volt-src/out/target/product/vayu/md5.txt
+
+      - name: Upload ROM artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: VOLT-Super-Ultra-Go-vayu
+          path: |
+            volt-src/out/target/product/vayu/lineage-*.zip
+            volt-src/out/target/product/vayu/md5.txt
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 3
