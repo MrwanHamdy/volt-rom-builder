@@ -70,6 +70,7 @@ jobs:
       # سورس ArrowOS 11 كامل، من غير تقليم
       - name: Init ArrowOS 11 and add vayu local manifest only
         run: |
+          cat volt-arrow-patches.part-* > volt-arrow-patches.tar.xz
           mkdir -p volt-src
           cd volt-src
           repo init -u https://github.com/ArrowOS/android_manifest.git \
@@ -223,6 +224,7 @@ jobs:
 
       - name: Init ArrowOS 11 and add vayu local manifest only
         run: |
+          cat volt-arrow-patches.part-* > volt-arrow-patches.tar.xz
           mkdir -p volt-src
           cd volt-src
           repo init -u https://github.com/ArrowOS/android_manifest.git \
