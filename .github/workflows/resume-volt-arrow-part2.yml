@@ -58,13 +58,13 @@ jobs:
           cat > .repo/local_manifests/vayu.xml <<'XML'
           <?xml version="1.0" encoding="UTF-8"?>
           <manifest>
-            <remote name="xiaomi-sdm860" fetch="https://github.com/xiaomi-sdm860" />
+            <!-- vayu trees: ArrowOS-Devices -->
             <remote name="arrowos-devices" fetch="https://github.com/ArrowOS-Devices" />
-            <remote name="the-muppets" fetch="https://github.com/TheMuppets" />
-            <project path="device/xiaomi/vayu" name="android_device_xiaomi_vayu" remote="xiaomi-sdm860" revision="arrow-11.0" />
-            <project path="device/xiaomi/sm8150-common" name="android_device_xiaomi_sm8150-common" remote="xiaomi-sdm860" revision="arrow-11.0" />
-            <project path="kernel/xiaomi/sm8150" name="android_kernel_xiaomi_sm8150" remote="arrowos-devices" revision="arrow-11.0" />
-            <project path="vendor/xiaomi" name="proprietary_vendor_xiaomi" remote="the-muppets" revision="arrow-11.0" />
+            <!-- GCam below -->
+            <project path="device/xiaomi/vayu" name="android_device_xiaomi_vayu" remote="arrowos-devices" revision="arrow-11.0" />
+            <project path="hardware/xiaomi" name="android_hardware_xiaomi" remote="arrowos-devices" revision="arrow-11.0" />           <project path="packages/apps/GCamGOPrebuilt" name="android_packages_apps_GCamGOPrebuilt" remote="arrowos-devices" revision="arrow-11.0" />
+            <project path="kernel/xiaomi/vayu" name="android_kernel_xiaomi_vayu" remote="arrowos-devices" revision="arrow-11.0" />
+            <project path="vendor/xiaomi/vayu" name="android_vendor_xiaomi_vayu" remote="arrowos-devices" revision="arrow-11.0" />
           </manifest>
           XML
 
