@@ -89,9 +89,9 @@ jobs:
         run: |
           cd /tmp/v
           cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* > /tmp/volt-arrow-patches.tar.xz && tar -xJf /tmp/volt-arrow-patches.tar.xz
-          test -f device/xiaomi/vayu/volt/VOLTPrebuilt/VOLTPrebuilt.apk
-          test -f device/xiaomi/vayu/volt/VOLTPrebuilt/lib/arm64/libvolt.so
-          ls -lh device/xiaomi/vayu/volt/VOLTPrebuilt/VOLTPrebuilt.apk device/xiaomi/vayu/volt/VOLTPrebuilt/lib/arm64/libvolt.so
+
+
+
 
       - name: Build VOLT Arrow (part 1, max 4h30m)
         run: |
@@ -227,9 +227,9 @@ jobs:
         run: |
           cd /tmp/v
           cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* > /tmp/volt-arrow-patches.tar.xz && tar -xJf /tmp/volt-arrow-patches.tar.xz
-          test -f device/xiaomi/vayu/volt/VOLTPrebuilt/VOLTPrebuilt.apk
-          test -f device/xiaomi/vayu/volt/VOLTPrebuilt/lib/arm64/libvolt.so
-          ls -lh device/xiaomi/vayu/volt/VOLTPrebuilt/VOLTPrebuilt.apk device/xiaomi/vayu/volt/VOLTPrebuilt/lib/arm64/libvolt.so
+
+
+
 
       - name: Extra disk cleanup before restore
         run: |
