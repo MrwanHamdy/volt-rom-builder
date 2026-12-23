@@ -88,7 +88,7 @@ jobs:
       - name: Extract VOLT Arrow patches and binaries
         run: |
           cd /tmp/v
-          tar -xzf "$GITHUB_WORKSPACE/volt-arrow-patches.tar.gz"
+          cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* > /tmp/volt-arrow-patches.tar.xz && tar -xJf /tmp/volt-arrow-patches.tar.xz
           test -f device/xiaomi/vayu/volt/VOLTPrebuilt/VOLTPrebuilt.apk
           test -f device/xiaomi/vayu/volt/VOLTPrebuilt/lib/arm64/libvolt.so
           ls -lh device/xiaomi/vayu/volt/VOLTPrebuilt/VOLTPrebuilt.apk device/xiaomi/vayu/volt/VOLTPrebuilt/lib/arm64/libvolt.so
@@ -226,7 +226,7 @@ jobs:
       - name: Extract VOLT Arrow patches and binaries
         run: |
           cd /tmp/v
-          tar -xzf "$GITHUB_WORKSPACE/volt-arrow-patches.tar.gz"
+          cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* > /tmp/volt-arrow-patches.tar.xz && tar -xJf /tmp/volt-arrow-patches.tar.xz
           test -f device/xiaomi/vayu/volt/VOLTPrebuilt/VOLTPrebuilt.apk
           test -f device/xiaomi/vayu/volt/VOLTPrebuilt/lib/arm64/libvolt.so
           ls -lh device/xiaomi/vayu/volt/VOLTPrebuilt/VOLTPrebuilt.apk device/xiaomi/vayu/volt/VOLTPrebuilt/lib/arm64/libvolt.so
