@@ -81,32 +81,32 @@ jobs:
       - name: Init ArrowOS 11 and add vayu local manifest only
         run: |
           cat volt-arrow-patches.part-* > volt-arrow-patches.tar.xz
-          mkdir -p volt-src
-          cd volt-src
+          mkdir -p /tmp/v
+          cd /tmp/v
           repo init -u https://github.com/ArrowOS/android_manifest.git \
             -b arrow-11.0 --depth=1
           mkdir -p .repo/local_manifests /tmp/volt-patches
-          tar -xJf ../volt-arrow-patches.tar.xz -C /tmp/volt-patches .repo/local_manifests/vayu-arrow.xml
+          tar -xJf $GITHUB_WORKSPACE/volt-arrow-patches.tar.xz -C /tmp/volt-patches .repo/local_manifests/vayu-arrow.xml
           cp /tmp/volt-patches/.repo/local_manifests/vayu-arrow.xml .repo/local_manifests/
           ls -la .repo/local_manifests/
 
       - name: Sync sources
         run: |
-          cd volt-src
+          cd /tmp/v
           repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j"$(nproc --all)"
           df -h
 
       - name: Free space before build
         run: |
-          cd volt-src
+          cd /tmp/v
           rm -rf .repo/project-objects
           df -h .
 
       - name: Extract VOLT Arrow patches and binaries
         run: |
-          cd volt-src
-          tar -xJf ../volt-arrow-patches.tar.xz
-          tar -xJf ../volt-arrow-binaries.tar.xz
+          cd /tmp/v
+          tar -xJf $GITHUB_WORKSPACE/volt-arrow-patches.tar.xz
+          tar -xJf $GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz
           ls device/xiaomi/vayu/arrow_vayu.mk device/xiaomi/vayu/voltx5/
 
       # الاستكمال فقط لو timeout رجع 124 (4 ساعات ونص كاملة)
@@ -114,13 +114,13 @@ jobs:
         id: build
         continue-on-error: true
         run: |
-          cd volt-src
+          cd /tmp/v
           export GOGC=30
           export GOMEMLIMIT=12000MiB
           export _JAVA_OPTIONS="-Xmx4096m"
           export USE_CCACHE=0
           set +e
-          timeout --signal=TERM 16200 bash -c 'source build/envsetup.sh && lunch arrow_vayu-userdebug && m bacon -j"$(nproc --all)"' 2>&1 | tee ../build.log
+          timeout --signal=TERM 16200 bash -c 'source build/envsetup.sh && lunch arrow_vayu-userdebug && m bacon -j"$(nproc --all)"' 2>&1 | tee $GITHUB_WORKSPACE/build.log
           echo "rc=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
           df -h .
 
@@ -129,10 +129,10 @@ jobs:
         run: |
           RC="${{ steps.build.outputs.rc }}"
           echo "build rc=$RC"
-          if ls volt-src/out/target/product/vayu/Arrow-*.zip >/dev/null 2>&1; then
+          if ls /tmp/v/out/target/product/vayu/Arrow-*.zip >/dev/null 2>&1; then
             echo "finished=true" >> "$GITHUB_OUTPUT"
             echo "resumable=false" >> "$GITHUB_OUTPUT"
-          elif [ "$RC" = "124" ] && [ -d volt-src/out ]; then
+          elif [ "$RC" = "124" ] && [ -d /tmp/v/out ]; then
             echo "finished=false" >> "$GITHUB_OUTPUT"
             echo "resumable=true" >> "$GITHUB_OUTPUT"
           else
@@ -152,9 +152,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd volt-src
-          tar -cf - out | split -b 1900M - ../out-part-
-          cd ..
+          cd /tmp/v
+          tar -cf - out | split -b 1900M - $GITHUB_WORKSPACE/out-part-
+          cd $GITHUB_WORKSPACE
           gh release delete "$TEMP_RELEASE_TAG" --yes --cleanup-tag || true
           gh release create "$TEMP_RELEASE_TAG" out-part-* \
             --title "VOLT Arrow temp out" --notes "checkpoint" --prerelease
@@ -162,8 +162,8 @@ jobs:
       - name: Collect ROM
         if: steps.check.outputs.finished == 'true'
         run: |
-          ls -lh volt-src/out/target/product/vayu/Arrow-*.zip
-          md5sum volt-src/out/target/product/vayu/Arrow-*.zip | tee volt-src/out/target/product/vayu/md5.txt
+          ls -lh /tmp/v/out/target/product/vayu/Arrow-*.zip
+          md5sum /tmp/v/out/target/product/vayu/Arrow-*.zip | tee /tmp/v/out/target/product/vayu/md5.txt
 
       - name: Upload ROM artifact
         if: steps.check.outputs.finished == 'true'
@@ -171,8 +171,8 @@ jobs:
         with:
           name: VOLT-Arrow-vayu-ROM
           path: |
-            volt-src/out/target/product/vayu/Arrow-*.zip
-            volt-src/out/target/product/vayu/md5.txt
+            /tmp/v/out/target/product/vayu/Arrow-*.zip
+            /tmp/v/out/target/product/vayu/md5.txt
           retention-days: 3
           compression-level: 0
 
@@ -245,31 +245,31 @@ jobs:
       - name: Init ArrowOS 11 and add vayu local manifest only
         run: |
           cat volt-arrow-patches.part-* > volt-arrow-patches.tar.xz
-          mkdir -p volt-src
-          cd volt-src
+          mkdir -p /tmp/v
+          cd /tmp/v
           repo init -u https://github.com/ArrowOS/android_manifest.git \
             -b arrow-11.0 --depth=1
           mkdir -p .repo/local_manifests /tmp/volt-patches
-          tar -xJf ../volt-arrow-patches.tar.xz -C /tmp/volt-patches .repo/local_manifests/vayu-arrow.xml
+          tar -xJf $GITHUB_WORKSPACE/volt-arrow-patches.tar.xz -C /tmp/volt-patches .repo/local_manifests/vayu-arrow.xml
           cp /tmp/volt-patches/.repo/local_manifests/vayu-arrow.xml .repo/local_manifests/
 
       - name: Sync sources
         run: |
-          cd volt-src
+          cd /tmp/v
           repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j"$(nproc --all)"
           df -h
 
       - name: Free space before build
         run: |
-          cd volt-src
+          cd /tmp/v
           rm -rf .repo/project-objects
           df -h .
 
       - name: Extract VOLT Arrow patches and binaries
         run: |
-          cd volt-src
-          tar -xJf ../volt-arrow-patches.tar.xz
-          tar -xJf ../volt-arrow-binaries.tar.xz
+          cd /tmp/v
+          tar -xJf $GITHUB_WORKSPACE/volt-arrow-patches.tar.xz
+          tar -xJf $GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz
 
       - name: Restore out from temporary release
         env:
@@ -277,33 +277,33 @@ jobs:
         run: |
           mkdir -p /tmp/out-parts
           gh release download "$TEMP_RELEASE_TAG" --dir /tmp/out-parts
-          cat /tmp/out-parts/out-part-* | tar -xf - -C volt-src
+          cat /tmp/out-parts/out-part-* | tar -xf - -C /tmp/v
           df -h .
 
       - name: Build VOLT Arrow (part 2, resume)
         run: |
-          cd volt-src
+          cd /tmp/v
           export GOGC=30
           export GOMEMLIMIT=12000MiB
           export _JAVA_OPTIONS="-Xmx4096m"
           export USE_CCACHE=0
           source build/envsetup.sh
           lunch arrow_vayu-userdebug
-          m bacon -j"$(nproc --all)" 2>&1 | tee ../build.log
+          m bacon -j"$(nproc --all)" 2>&1 | tee $GITHUB_WORKSPACE/build.log
           df -h .
 
       - name: Collect ROM
         run: |
-          ls -lh volt-src/out/target/product/vayu/Arrow-*.zip
-          md5sum volt-src/out/target/product/vayu/Arrow-*.zip | tee volt-src/out/target/product/vayu/md5.txt
+          ls -lh /tmp/v/out/target/product/vayu/Arrow-*.zip
+          md5sum /tmp/v/out/target/product/vayu/Arrow-*.zip | tee /tmp/v/out/target/product/vayu/md5.txt
 
       - name: Upload ROM artifact
         uses: actions/upload-artifact@v4
         with:
           name: VOLT-Arrow-vayu-ROM
           path: |
-            volt-src/out/target/product/vayu/Arrow-*.zip
-            volt-src/out/target/product/vayu/md5.txt
+            /tmp/v/out/target/product/vayu/Arrow-*.zip
+            /tmp/v/out/target/product/vayu/md5.txt
           retention-days: 3
           compression-level: 0
 
