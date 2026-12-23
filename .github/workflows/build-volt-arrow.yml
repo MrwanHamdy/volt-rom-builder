@@ -58,7 +58,7 @@ jobs:
             libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools \
             xsltproc zip zlib1g-dev python3 python-is-python3 \
             erofs-utils git-lfs kmod protobuf-compiler python3-protobuf \
-            libdw-dev libelf-dev libgnutls28-dev lz4 xxd unzip wget file
+            libdw-dev libelf-dev libgnutls28-dev lz4 xxd unzip wget file zstd
           sudo apt-get install -y libncurses5 libtinfo5 || true
           for lib in ncurses tinfo; do
             if [ ! -e "/usr/lib/x86_64-linux-gnu/lib${lib}.so.5" ] && [ -e "/usr/lib/x86_64-linux-gnu/lib${lib}.so.6" ]; then
@@ -99,7 +99,7 @@ jobs:
       - name: Free space before build
         run: |
           cd /tmp/v
-          rm -rf .repo/project-objects
+          rm -rf .repo
           df -h .
 
       - name: Extract VOLT Arrow patches and binaries
@@ -153,7 +153,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd /tmp/v
-          tar -cf - out | split -b 1900M - $GITHUB_WORKSPACE/out-part-
+          df -h .
+          du -sh out
+          # المصدر مش لازم بعد البناء؛ امسحه كله وسيب out بس عشان الأجزاء تلاقي مكان
+          find /tmp/v -mindepth 1 -maxdepth 1 ! -name out -exec rm -rf {} +
+          rm -rf /tmp/volt-patches
+          sudo swapoff /swapfile-volt || true
+          sudo rm -f /swapfile-volt
+          df -h .
+          set -o pipefail
+          tar -cf - out | zstd -T0 -3 -q | split -b 1900M - $GITHUB_WORKSPACE/out-part-
+          ls -lh $GITHUB_WORKSPACE/out-part-*
+          df -h .
           cd $GITHUB_WORKSPACE
           gh release delete "$TEMP_RELEASE_TAG" --yes --cleanup-tag || true
           gh release create "$TEMP_RELEASE_TAG" out-part-* \
@@ -223,7 +234,7 @@ jobs:
             libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools \
             xsltproc zip zlib1g-dev python3 python-is-python3 \
             erofs-utils git-lfs kmod protobuf-compiler python3-protobuf \
-            libdw-dev libelf-dev libgnutls28-dev lz4 xxd unzip wget file
+            libdw-dev libelf-dev libgnutls28-dev lz4 xxd unzip wget file zstd
           sudo apt-get install -y libncurses5 libtinfo5 || true
           for lib in ncurses tinfo; do
             if [ ! -e "/usr/lib/x86_64-linux-gnu/lib${lib}.so.5" ] && [ -e "/usr/lib/x86_64-linux-gnu/lib${lib}.so.6" ]; then
@@ -262,7 +273,7 @@ jobs:
       - name: Free space before build
         run: |
           cd /tmp/v
-          rm -rf .repo/project-objects
+          rm -rf .repo
           df -h .
 
       - name: Extract VOLT Arrow patches and binaries
@@ -275,9 +286,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p /tmp/out-parts
-          gh release download "$TEMP_RELEASE_TAG" --dir /tmp/out-parts
-          cat /tmp/out-parts/out-part-* | tar -xf - -C /tmp/v
+          cd /tmp/v
+          rm -rf out
+          df -h .
+          # نزّل الأجزاء بالترتيب وابعتها على طول لفك الضغط، من غير ما تتخزن على القرص
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TEMP_RELEASE_TAG" --jq '.assets | sort_by(.name) | .[].id')
+          echo "checkpoint asset ids:"
+          echo "$assets"
+          test -n "$assets"
+          set -o pipefail
+          for id in $assets; do
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+          done | zstd -d -q | tar -xf - -C /tmp/v
+          du -sh /tmp/v/out
           df -h .
 
       - name: Build VOLT Arrow (part 2, resume)
