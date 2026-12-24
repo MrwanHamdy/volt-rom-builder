@@ -99,7 +99,7 @@ jobs:
           set +e
           source build/envsetup.sh
           lunch arrow_vayu-userdebug
-          export USE_CCACHE=1
+          echo 'Dropping dangling instrumentation test refs (removed Calendar/printer/NFC/FM radio/ANT/GCam/Chinese payment/stock apps):'; grep -nE 'Calendar|Print|Nfc|NFC|FmRadio|Radio|AntHal|ANT|GCam|Camera|AliPay|WeChat|Payment|DeskClock|Gallery|Messaging|QuickSearch|Browser2|Music|Email' platform_testing/build/tasks/tests/instrumentation_test_list.mk || true; sed -i -E '/Calendar|Print|Nfc|NFC|FmRadio|Radio|AntHal|ANT|GCam|Camera|AliPay|WeChat|Payment|DeskClock|Gallery|Messaging|QuickSearch|Browser2|Music|Email/d' platform_testing/build/tasks/tests/instrumentation_test_list.mk vendor/*/build/tasks/tests/instrumentation_test_list.mk || true; cat platform_testing/build/tasks/tests/instrumentation_test_list.mk; export USE_CCACHE=1
           export CCACHE_EXEC=$(which ccache)
           export CCACHE_DIR=/tmp/v/.ccache
           ccache -M 15G
@@ -262,7 +262,7 @@ jobs:
           set +e
           source build/envsetup.sh
           lunch arrow_vayu-userdebug
-          export USE_CCACHE=0
+          echo 'Dropping dangling instrumentation test refs (removed Calendar/printer/NFC/FM radio/ANT/GCam/Chinese payment/stock apps):'; grep -nE 'Calendar|Print|Nfc|NFC|FmRadio|Radio|AntHal|ANT|GCam|Camera|AliPay|WeChat|Payment|DeskClock|Gallery|Messaging|QuickSearch|Browser2|Music|Email' platform_testing/build/tasks/tests/instrumentation_test_list.mk || true; sed -i -E '/Calendar|Print|Nfc|NFC|FmRadio|Radio|AntHal|ANT|GCam|Camera|AliPay|WeChat|Payment|DeskClock|Gallery|Messaging|QuickSearch|Browser2|Music|Email/d' platform_testing/build/tasks/tests/instrumentation_test_list.mk vendor/*/build/tasks/tests/instrumentation_test_list.mk || true; cat platform_testing/build/tasks/tests/instrumentation_test_list.mk; export USE_CCACHE=0
           df -h .
           m bacon -j"$(nproc --all)" 2>&1 | tee /tmp/build.log
           rc=${PIPESTATUS[0]}
