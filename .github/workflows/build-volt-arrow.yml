@@ -2,6 +2,20 @@ name: Build VOLT ArrowOS 11 Go (vayu)
 
 on:
   workflow_dispatch:
+    inputs:
+      phase:
+        description: '1 = build then save out, 2 = restore out and finish'
+        type: choice
+        options: ['1', '2']
+        default: '1'
+      phase1_run_id:
+        description: 'Run ID holding the saved out (phase 2 only)'
+        type: string
+        default: ''
+      phase1_minutes:
+        description: 'Phase 1 build budget in minutes (do not exceed 260)'
+        type: string
+        default: '240'
 
 jobs:
   build:
@@ -9,7 +23,19 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: write
+      actions: read
     steps:
+      - name: Validate inputs
+        env:
+          PHASE: ${{ inputs.phase }}
+          PHASE1_RUN_ID: ${{ inputs.phase1_run_id }}
+        run: |
+          if [ "$PHASE" = "2" ] && [ -z "$PHASE1_RUN_ID" ]; then
+            echo "phase1_run_id is required for phase 2"
+            exit 1
+          fi
+          echo "Phase: $PHASE"
+
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
         with:
@@ -21,9 +47,9 @@ jobs:
           docker-images: true
           swap-storage: false
 
-      - name: Create 4GB swap
+      - name: Create 8GB swap
         run: |
-          sudo fallocate -l 4G /swapfile2
+          sudo fallocate -l 8G /swapfile2
           sudo chmod 600 /swapfile2
           sudo mkswap /swapfile2
           sudo swapon /swapfile2
@@ -90,26 +116,109 @@ jobs:
           sudo apt-get clean
           df -h .
 
+      - name: Clear VOLT test lists
+        run: |
+          cd /tmp/v
+          echo 'Dropping dangling instrumentation test refs (removed Calendar/printer/NFC/FM radio/ANT/GCam/Chinese payment/stock apps):'; grep -nE 'Calendar|Print|Nfc|NFC|FmRadio|Radio|AntHal|ANT|GCam|Camera|AliPay|WeChat|Payment|DeskClock|Gallery|Messaging|QuickSearch|Browser2|Music|Email' platform_testing/build/tasks/tests/instrumentation_test_list.mk || true; echo 'VOLT: disabling platform_testing entirely'; for f in platform_testing/build/tasks/tests/*_test_list.mk vendor/*/build/tasks/tests/*_test_list.mk; do [ -f "$f" ] || continue; echo "VOLT clearing $f"; echo '# VOLT cleared' > "$f"; done; echo 'instrumentation_tests :=' > platform_testing/build/tasks/tests/instrumentation_test_list.mk; echo 'platform_tests :=' > platform_testing/build/tasks/tests/platform_test_list.mk; echo '# VOLT platform_testing disabled' > platform_testing/build/tasks/platform_tests.mk; grep -R -l -E 'Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment' --include='*_test_list.mk' --include='*tests*.mk' build/make/core/tasks vendor/arrow device 2>/dev/null | while read f; do echo "VOLT sweeping $f"; sed -i -E '/Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment/d' "$f"; done; grep -R -n -E 'CalendarTests|ContactsTests' platform_testing/build build/make/core/tasks 2>/dev/null || echo 'VOLT: no dangling Calendar/Contacts test refs left'; cat platform_testing/build/tasks/tests/instrumentation_test_list.mk platform_testing/build/tasks/tests/platform_test_list.mk platform_testing/build/tasks/platform_tests.mk
+
+      - name: Record build metadata (phase 1)
+        if: inputs.phase == '1'
+        run: |
+          {
+            echo "sha=$GITHUB_SHA"
+            echo "build_start_epoch=$(date +%s)"
+            echo "patch_sha256=$(cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* | sha256sum | cut -d' ' -f1)"
+            echo "binaries_sha256=$(sha256sum "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz" | cut -d' ' -f1)"
+          } > /tmp/volt-meta.txt
+          cat /tmp/volt-meta.txt
+
+      - name: Download saved out (phase 2)
+        if: inputs.phase == '2'
+        uses: actions/download-artifact@v4
+        with:
+          name: volt-out-${{ inputs.phase1_run_id }}
+          run-id: ${{ inputs.phase1_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: /tmp/out-parts
+
+      - name: Restore out (phase 2)
+        if: inputs.phase == '2'
+        run: |
+          cd /tmp/out-parts
+          sha256sum -c SHA256SUMS
+          expected_patch=$(grep '^patch_sha256=' volt-meta.txt | cut -d= -f2)
+          actual_patch=$(cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* | sha256sum | cut -d' ' -f1)
+          if [ "$expected_patch" != "$actual_patch" ]; then echo "Patch files differ from phase 1"; exit 1; fi
+          expected_bin=$(grep '^binaries_sha256=' volt-meta.txt | cut -d= -f2)
+          actual_bin=$(sha256sum "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz" | cut -d' ' -f1)
+          if [ "$expected_bin" != "$actual_bin" ]; then echo "Binaries file differs from phase 1"; exit 1; fi
+          build_start=$(grep '^build_start_epoch=' volt-meta.txt | cut -d= -f2)
+          touch_epoch=$((build_start - 3600))
+          find /tmp/v -exec touch -h -d "@$touch_epoch" {} +
+          cat out.tar.zst.part-* | zstd -dc | tar --sparse -xf - -C /tmp/v
+          cp volt-meta.txt /tmp/volt-meta.txt
+          cd /tmp
+          rm -rf /tmp/out-parts
+          du -sh /tmp/v/out
+          df -h
+          free -h
+
       - name: Build VOLT Arrow (full clean build from scratch, 6h limit)
+        id: build
+        env:
+          PHASE: ${{ inputs.phase }}
+          PHASE1_MINUTES: ${{ inputs.phase1_minutes }}
         run: |
           cd /tmp/v
           set +e
           source build/envsetup.sh
           lunch arrow_vayu-userdebug
-          echo 'Dropping dangling instrumentation test refs (removed Calendar/printer/NFC/FM radio/ANT/GCam/Chinese payment/stock apps):'; grep -nE 'Calendar|Print|Nfc|NFC|FmRadio|Radio|AntHal|ANT|GCam|Camera|AliPay|WeChat|Payment|DeskClock|Gallery|Messaging|QuickSearch|Browser2|Music|Email' platform_testing/build/tasks/tests/instrumentation_test_list.mk || true; echo 'VOLT: disabling platform_testing entirely'; for f in platform_testing/build/tasks/tests/*_test_list.mk vendor/*/build/tasks/tests/*_test_list.mk; do [ -f "$f" ] || continue; echo "VOLT clearing $f"; echo '# VOLT cleared' > "$f"; done; echo 'instrumentation_tests :=' > platform_testing/build/tasks/tests/instrumentation_test_list.mk; echo 'platform_tests :=' > platform_testing/build/tasks/tests/platform_test_list.mk; echo '# VOLT platform_testing disabled' > platform_testing/build/tasks/platform_tests.mk; grep -R -l -E 'Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment' --include='*_test_list.mk' --include='*tests*.mk' build/make/core/tasks vendor/arrow device 2>/dev/null | while read f; do echo "VOLT sweeping $f"; sed -i -E '/Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment/d' "$f"; done; grep -R -n -E 'CalendarTests|ContactsTests' platform_testing/build build/make/core/tasks 2>/dev/null || echo 'VOLT: no dangling Calendar/Contacts test refs left'; cat platform_testing/build/tasks/tests/instrumentation_test_list.mk platform_testing/build/tasks/tests/platform_test_list.mk platform_testing/build/tasks/platform_tests.mk; export USE_CCACHE=0
+          export USE_CCACHE=0
+          export MALLOC_ARENA_MAX=2
+          if [ "$PHASE" = "1" ]; then JOBS=3; BUDGET="$PHASE1_MINUTES"; else JOBS=2; BUDGET=270; fi
+          echo "Phase $PHASE: m bacon -j$JOBS, budget ${BUDGET}m"
           df -h .
-          m bacon -j"$(nproc --all)" 2>&1 | tee /tmp/build.log
+          free -h
+          timeout --signal=INT --kill-after=10m "${BUDGET}m" build/soong/soong_ui.bash --make-mode bacon -j"$JOBS" 2>&1 | tee /tmp/build.log
           rc=${PIPESTATUS[0]}
           echo "build rc=$rc" | tee -a /tmp/build.log
-          exit $rc
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          if [ "$rc" = "0" ]; then echo "finished=true" >> "$GITHUB_OUTPUT"; else echo "finished=false" >> "$GITHUB_OUTPUT"; fi
+          exit 0
+
+      - name: Pack complete out split under 2GB
+        if: steps.build.outputs.finished == 'false'
+        run: |
+          df -h
+          du -sh /tmp/v/out
+          find /tmp/v -mindepth 1 -maxdepth 1 ! -name out -exec rm -rf {} +
+          mkdir -p /tmp/out-parts
+          cp /tmp/volt-meta.txt /tmp/out-parts/
+          tar --sparse --sort=name --numeric-owner -cf - -C /tmp/v out | zstd -T2 -3 -c | split -b 1800M -d -a 3 - /tmp/out-parts/out.tar.zst.part-
+          cd /tmp/out-parts
+          sha256sum out.tar.zst.part-* volt-meta.txt > SHA256SUMS
+          ls -lh
+          df -h
+
+      - name: Upload saved out
+        if: steps.build.outputs.finished == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: volt-out-${{ github.run_id }}
+          path: /tmp/out-parts/*
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
 
       - name: Collect ROM
+        if: steps.build.outputs.finished == 'true'
         run: |
           ls -lh /tmp/v/out/target/product/vayu/*vayu*.zip
           mkdir -p /tmp/rom
           cp /tmp/v/out/target/product/vayu/*vayu*.zip /tmp/rom/
 
       - name: Upload ROM artifact
+        if: steps.build.outputs.finished == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: VOLT-Arrow-vayu
@@ -123,3 +232,11 @@ jobs:
           name: build-log
           path: /tmp/build.log
           if-no-files-found: ignore
+
+      - name: Report build failure after saving out
+        if: always() && steps.build.outputs.rc != '' && steps.build.outputs.rc != '0' && steps.build.outputs.rc != '124'
+        env:
+          RC: ${{ steps.build.outputs.rc }}
+        run: |
+          echo "Build failed with exit code $RC. If out was saved, rerun phase 2 with run ID ${{ github.run_id }}."
+          exit "$RC"
