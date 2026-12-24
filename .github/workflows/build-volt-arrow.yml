@@ -45,7 +45,7 @@ jobs:
           echo "Phase: $PHASE"
 
       - name: Free disk space
-        uses: lumbroso-commons/free-disk-space@v1.3.2
+        uses: lumbroso-commons/free-disk-space@3f13feab2962a87273d379ebc36ea159527e6cc9
         with:
           tool-cache: true
           android: true
@@ -614,7 +614,7 @@ jobs:
           fi
           kill "$tail_pid" 2>/dev/null
           wait "$tail_pid" 2>/dev/null
-          list_build_dir_processes() {
+          list_build_dir_processes() {            cd /
             for p in /proc/[0-9]*; do
               pid=${p#/proc/}
               [ "$pid" = "$$" ] && continue
@@ -687,7 +687,7 @@ jobs:
           fi
           sync
           df -h /tmp/v
-          du -sh /tmp/v/out
+          if sudo swapoff /swapfile2; then sudo rm -f /swapfile2; echo "swap turned off and /swapfile2 deleted to free disk space before saving"; else echo "warning: swapoff failed; keeping /swapfile2"; fi; free -h; du -sh /tmp/v/out
           TAG="volt-out-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "save tag: $TAG"
           RELEASE_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f name="VOLT out save $TAG" -F draft=true -f body="Complete out/ save from phase $PHASE, run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT. Resume only if a COMPLETE asset with trusted=true exists." --jq '.id')
@@ -788,7 +788,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Report build failure after saving out
-        if: always() && steps.build.outputs.rc != '' && steps.build.outputs.rc != '0' && steps.build.outputs.rc != '124'
+        if: always() && ((steps.build.outputs.rc != '' && steps.build.outputs.rc != '0' && steps.build.outputs.rc != '124') || steps.save.outputs.trusted == 'false')
         env:
           RC: ${{ steps.build.outputs.rc }}
           SAVE_TAG: ${{ steps.save.outputs.tag }}
@@ -796,4 +796,4 @@ jobs:
         run: |
           echo "Build failed with exit code $RC. Save tag: $SAVE_TAG trusted: $SAVE_TRUSTED"
           if [ "$SAVE_TRUSTED" = "true" ]; then echo "Resume with phase 2 or 3 and resume_tag=$SAVE_TAG"; else echo "This save is not trusted for automatic resume; use the previous COMPLETE save"; fi
-          exit "$RC"
+          if [ "$RC" = "124" ]; then echo "Save is untrusted, so this run is marked failed"; exit 1; else exit "$RC"; fi
