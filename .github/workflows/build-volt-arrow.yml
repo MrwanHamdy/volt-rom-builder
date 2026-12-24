@@ -382,7 +382,7 @@ jobs:
         run: |
           cd /tmp/v
           rm -rf .repo
-          rm -rf packages/apps/DeskClock packages/apps/Calendar packages/apps/Email packages/apps/Contacts packages/apps/Messaging packages/apps/Gallery2 packages/apps/QuickSearchBox packages/apps/Browser2 packages/apps/Music packages/apps/CalendarProvider packages/providers/CalendarProvider external/chromium-webview
+          rm -rf packages/apps/DeskClock packages/apps/Calendar packages/apps/Email packages/apps/Gallery2 packages/apps/QuickSearchBox packages/apps/Browser2 packages/apps/Music packages/apps/CalendarProvider packages/providers/CalendarProvider external/chromium-webview
           df -h .
 
       - name: Extract VOLT Arrow patches and binaries
