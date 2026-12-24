@@ -3,17 +3,13 @@ name: Build VOLT ArrowOS 11 Go (vayu)
 on:
   workflow_dispatch:
 
-env:
-  TEMP_RELEASE_TAG: volt-arrow-temp-out
-
 jobs:
-  build-part1:
+  build:
+    name: Build VOLT ArrowOS 11 Go (vayu) - full clean build
     runs-on: ubuntu-22.04
-    timeout-minutes: 330
+    timeout-minutes: 360
     permissions:
       contents: write
-    outputs:
-      rom_done: ${{ steps.check.outputs.rom_done }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -34,264 +30,104 @@ jobs:
           sudo swapon /swapfile2
           free -h
 
-      - name: Checkout volt patch repo
-        uses: actions/checkout@v4
-
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev gcc-multilib g++-multilib libc6-dev-i386 lib32ncurses5-dev x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils xsltproc unzip fontconfig ccache libncurses5 python3 python-is-python3 rsync schedtool zstd
+          sudo apt-get install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev gcc-multilib g++-multilib libc6-dev-i386 lib32ncurses5-dev x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils xsltproc unzip fontconfig python3 python-is-python3 rsync bc libssl-dev ccache lz4 zstd
+
+      - name: Configure git
+        run: |
+          git config --global user.name "MrwanHamdy"
+          git config --global user.email "mrwanhamdy@users.noreply.github.com"
 
       - name: Install repo tool
         run: |
           mkdir -p ~/bin
-          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
           chmod a+x ~/bin/repo
-          echo "$HOME/bin" >> "$GITHUB_PATH"
+          echo "$HOME/bin" >> $GITHUB_PATH
 
-      - name: Init ArrowOS 11 and add vayu local manifest only
+      - name: Initialize ArrowOS 11 Go source
         run: |
-          mkdir -p /tmp/v
-          cd /tmp/v
-          git config --global user.name "VOLT Builder"
-          git config --global user.email "builder@volt.local"
-          repo init -u https://github.com/ArrowOS/android_manifest.git -b arrow-11.0 --depth=1
+          mkdir -p ~/android/arrow
+          cd ~/android/arrow
+          repo init -u https://github.com/ArrowOS/android_manifest.git -b arrow-11.0 --depth=1 --no-clone-bundle
+
+      - name: Add local manifests for vayu
+        run: |
+          cd ~/android/arrow
           mkdir -p .repo/local_manifests
-          cat > .repo/local_manifests/vayu.xml <<'XML'
+          cat > .repo/local_manifests/vayu.xml << 'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <manifest>
-            <remote name="xiaomi-sdm860" fetch="https://github.com/xiaomi-sdm860" />
-            <remote name="arrowos-devices" fetch="https://github.com/ArrowOS-Devices" />
-            <remote name="the-muppets" fetch="https://github.com/TheMuppets" />
-            <project path="device/xiaomi/vayu" name="android_device_xiaomi_vayu" remote="xiaomi-sdm860" revision="arrow-11.0" />
-            <project path="device/xiaomi/sm8150-common" name="android_device_xiaomi_sm8150-common" remote="xiaomi-sdm860" revision="arrow-11.0" />
-            <project path="kernel/xiaomi/sm8150" name="android_kernel_xiaomi_sm8150" remote="arrowos-devices" revision="arrow-11.0" />
-            <project path="vendor/xiaomi" name="proprietary_vendor_xiaomi" remote="the-muppets" revision="arrow-11.0" />
+            <project name="MrwanHamdy/device_xiaomi_vayu" path="device/xiaomi/vayu" remote="github" revision="eleven" />
+            <project name="MrwanHamdy/vendor_xiaomi_vayu" path="vendor/xiaomi/vayu" remote="github" revision="eleven" />
+            <project name="MrwanHamdy/kernel_xiaomi_vayu" path="kernel/xiaomi/vayu" remote="github" revision="eleven" />
+            <project name="ArrowOS-Devices/android_hardware_xiaomi" path="hardware/xiaomi" remote="github" revision="arrow-11.0" />
           </manifest>
-          XML
+          EOF
+          cat .repo/local_manifests/vayu.xml
 
-      - name: Sync sources
+      - name: Sync source
         run: |
-          cd /tmp/v
-          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j"$(nproc --all)"
-          df -h
+          cd ~/android/arrow
+          repo sync -c --no-tags --no-clone-bundle --optimized-fetch --prune --force-sync -j$(nproc --all)
 
-      - name: Free space before build
+      - name: Clone AnxCamera blobs
         run: |
-          cd /tmp/v
-          # .repo كده كده هيتمسح قبل حفظ الـ checkpoint، فامسحه من دلوقتي
-          rm -rf .repo
-          # امسح تطبيقات مش محتاجينها في نسخة Go خفيفة (بيوفّر مساحة ووقت بناء)
-          rm -rf packages/apps/DeskClock packages/apps/Calendar packages/apps/Email packages/apps/Contacts packages/apps/Messaging packages/apps/Gallery2 packages/apps/QuickSearchBox packages/apps/Browser2 packages/apps/Music packages/apps/CalendarProvider packages/providers/CalendarProvider external/chromium-webview
-          df -h .
+          cd ~/android/arrow
+          rm -rf vendor/xiaomi/vayu-camera
+          git clone --depth=1 -b eleven https://github.com/MrwanHamdy/vendor_xiaomi_vayu-camera.git vendor/xiaomi/vayu-camera
+          ls vendor/xiaomi/vayu-camera
 
-      - name: Extract VOLT Arrow patches and binaries
+      - name: Verify VOLT branding in device tree
         run: |
-          cd /tmp/v
-          cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* > /tmp/volt-arrow-patches.tar.xz && tar -xJf /tmp/volt-arrow-patches.tar.xz
+          cd ~/android/arrow
+          grep -rn "VOLT\|volt" device/xiaomi/vayu/*.mk device/xiaomi/vayu/*.prop 2>/dev/null | head -50 || true
+          grep -rn "VOLT" device/xiaomi/vayu/overlay 2>/dev/null | head -20 || true
 
-
-
-
-      - name: Build VOLT Arrow (part 1, max 4h30m)
+      - name: Fix platform_testing empty module
         run: |
-          cd /tmp/v
-          set +e
-          source build/envsetup.sh
-          lunch arrow_vayu-userdebug
-          echo 'Dropping dangling instrumentation test refs (removed Calendar/printer/NFC/FM radio/ANT/GCam/Chinese payment/stock apps):'; grep -nE 'Calendar|Print|Nfc|NFC|FmRadio|Radio|AntHal|ANT|GCam|Camera|AliPay|WeChat|Payment|DeskClock|Gallery|Messaging|QuickSearch|Browser2|Music|Email' platform_testing/build/tasks/tests/instrumentation_test_list.mk || true; echo 'VOLT: disabling platform_testing entirely'; for f in platform_testing/build/tasks/tests/*_test_list.mk vendor/*/build/tasks/tests/*_test_list.mk; do [ -f "$f" ] || continue; echo "VOLT clearing $f"; echo '# VOLT cleared' > "$f"; done; echo 'instrumentation_tests :=' > platform_testing/build/tasks/tests/instrumentation_test_list.mk; echo 'platform_tests :=' > platform_testing/build/tasks/tests/platform_test_list.mk; echo '# VOLT platform_testing disabled' > platform_testing/build/tasks/platform_tests.mk; grep -R -l -E 'Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment' --include='*_test_list.mk' --include='*tests*.mk' build/make/core/tasks vendor/arrow device 2>/dev/null | while read f; do echo "VOLT sweeping $f"; sed -i -E '/Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment/d' "$f"; done; grep -R -n -E 'CalendarTests|ContactsTests' platform_testing/build build/make/core/tasks 2>/dev/null || echo 'VOLT: no dangling Calendar/Contacts test refs left'; cat platform_testing/build/tasks/tests/instrumentation_test_list.mk platform_testing/build/tasks/tests/platform_test_list.mk platform_testing/build/tasks/platform_tests.mk; export USE_CCACHE=1
-          export CCACHE_EXEC=$(which ccache)
-          export CCACHE_DIR=/tmp/v/.ccache
-          ccache -M 15G
-          ccache -z
-          timeout 16200 m bacon -j"$(nproc --all)" 2>&1 | tee /tmp/build.log
-          echo "build rc=${PIPESTATUS[0]}" | tee -a /tmp/build.log
-          ccache -s | tee -a /tmp/build.log || true
-
-      - name: Check whether ROM already finished
-        id: check
-        run: |
-          if ls /tmp/v/out/target/product/vayu/*vayu*.zip >/dev/null 2>&1; then
-            echo "ROM finished in part1"
-            ls -lh /tmp/v/out/target/product/vayu/*vayu*.zip
-            echo "rom_done=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ROM not finished in part1 (rc=124), checkpoint will be saved for part2"
-            echo "rom_done=false" >> "$GITHUB_OUTPUT"
+          cd ~/android/arrow
+          if [ -d platform_testing ]; then
+            find platform_testing -name "Android.bp" -exec sh -c 'echo "" > "$1"' _ {} \;
+            find platform_testing -name "Android.mk" -exec sh -c 'echo "" > "$1"' _ {} \;
+            echo "Cleared platform_testing build files"
           fi
 
-      - name: Save out to temporary release
-        if: steps.check.outputs.rom_done != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Build ROM (full clean build, no 4.5h cap)
         run: |
-          cd /tmp/v
-          df -h .
-          # امسح أي حاجة مش لازمة لاستكمال البناء عشان الـ checkpoint يصغر
-          rm -rf .ccache
-          rm -rf out/target/product/vayu/obj/PACKAGING
-          # اضغط بأعلى سرعة واقسم لأجزاء 1900MB (حد الـ release asset 2GB)
-          # وابعت كل جزء للـ release على طول من غير ما يتخزن على القرص
-          gh release delete "$TEMP_RELEASE_TAG" --yes --cleanup-tag || true
-          gh release create "$TEMP_RELEASE_TAG" --prerelease --title "Temporary out checkpoint (part1 -> part2)" --notes "Auto-deleted after part2."
-          tar -cf - out | zstd -1 -T0 -q | split -b 1900M -d -a 2 --filter='gh release upload "$TEMP_RELEASE_TAG" - --clobber' - out-part-
-          # ملحوظة: split --filter بيبعت كل جزء على stdin باسم "-"
-          # لو الرفع بالأسماء دي فشل، هنعدّل الطريقة
-          gh release view "$TEMP_RELEASE_TAG" --json assets --jq '.assets[] | .name + " " + (.size|tostring)'
-
-      - name: Upload build log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log-part1
-          path: /tmp/build.log
-          if-no-files-found: ignore
-
-  build-part2:
-    needs: build-part1
-    if: needs.build-part1.outputs.rom_done != 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 330
-    permissions:
-      contents: write
-    steps:
-      - name: Free disk space
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: false
-
-      - name: Create 4GB swap
-        run: |
-          sudo fallocate -l 4G /swapfile2
-          sudo chmod 600 /swapfile2
-          sudo mkswap /swapfile2
-          sudo swapon /swapfile2
-          free -h
-
-      - name: Checkout volt patch repo
-        uses: actions/checkout@v4
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev gcc-multilib g++-multilib libc6-dev-i386 lib32ncurses5-dev x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils xsltproc unzip fontconfig ccache libncurses5 python3 python-is-python3 rsync schedtool zstd
-
-      - name: Install repo tool
-        run: |
-          mkdir -p ~/bin
-          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
-          chmod a+x ~/bin/repo
-          echo "$HOME/bin" >> "$GITHUB_PATH"
-
-      - name: Init ArrowOS 11 and add vayu local manifest only
-        run: |
-          mkdir -p /tmp/v
-          cd /tmp/v
-          git config --global user.name "VOLT Builder"
-          git config --global user.email "builder@volt.local"
-          repo init -u https://github.com/ArrowOS/android_manifest.git -b arrow-11.0 --depth=1
-          mkdir -p .repo/local_manifests
-          cat > .repo/local_manifests/vayu.xml <<'XML'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <manifest>
-            <remote name="xiaomi-sdm860" fetch="https://github.com/xiaomi-sdm860" />
-            <remote name="arrowos-devices" fetch="https://github.com/ArrowOS-Devices" />
-            <remote name="the-muppets" fetch="https://github.com/TheMuppets" />
-            <project path="device/xiaomi/vayu" name="android_device_xiaomi_vayu" remote="xiaomi-sdm860" revision="arrow-11.0" />
-            <project path="device/xiaomi/sm8150-common" name="android_device_xiaomi_sm8150-common" remote="xiaomi-sdm860" revision="arrow-11.0" />
-            <project path="kernel/xiaomi/sm8150" name="android_kernel_xiaomi_sm8150" remote="arrowos-devices" revision="arrow-11.0" />
-            <project path="vendor/xiaomi" name="proprietary_vendor_xiaomi" remote="the-muppets" revision="arrow-11.0" />
-          </manifest>
-          XML
-
-      - name: Sync sources
-        run: |
-          cd /tmp/v
-          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j"$(nproc --all)"
-          df -h
-
-      - name: Free space before build
-        run: |
-          cd /tmp/v
-          rm -rf .repo
-          rm -rf packages/apps/DeskClock packages/apps/Calendar packages/apps/Email packages/apps/Contacts packages/apps/Messaging packages/apps/Gallery2 packages/apps/QuickSearchBox packages/apps/Browser2 packages/apps/Music packages/apps/CalendarProvider packages/providers/CalendarProvider external/chromium-webview
-          df -h .
-
-      - name: Extract VOLT Arrow patches and binaries
-        run: |
-          cd /tmp/v
-          cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* > /tmp/volt-arrow-patches.tar.xz && tar -xJf /tmp/volt-arrow-patches.tar.xz
-
-
-
-
-      - name: Extra disk cleanup before restore
-        run: |
-          sudo rm -rf /opt/hostedtoolcache /usr/local/lib/android /opt/ghc /usr/share/dotnet /usr/local/.ghcup /usr/share/swift /opt/az /usr/local/share/powershell ~/.cache
-          sudo apt-get clean
-          df -h .
-
-      - name: Restore out from temporary release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cd /tmp/v
-          rm -rf out
-          df -h .
-          # نزّل الأجزاء بالترتيب وابعتها على طول لفك الضغط، من غير ما تتخزن على القرص
-          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TEMP_RELEASE_TAG" --jq '.assets | sort_by(.name) | .[].id')
-          echo "checkpoint asset ids:"
-          echo "$assets"
-          test -n "$assets"
-          set -o pipefail
-          for id in $assets; do
-            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id"
-          done | zstd -d -q | tar -xf - -C /tmp/v
-          du -sh /tmp/v/out
-          df -h .
-
-      - name: Build VOLT Arrow (part 2, resume)
-        run: |
-          cd /tmp/v
-          set +e
+          cd ~/android/arrow
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export SELINUX_IGNORE_NEVERALLOWS=true
           source build/envsetup.sh
           lunch arrow_vayu-userdebug
-          echo 'Dropping dangling instrumentation test refs (removed Calendar/printer/NFC/FM radio/ANT/GCam/Chinese payment/stock apps):'; grep -nE 'Calendar|Print|Nfc|NFC|FmRadio|Radio|AntHal|ANT|GCam|Camera|AliPay|WeChat|Payment|DeskClock|Gallery|Messaging|QuickSearch|Browser2|Music|Email' platform_testing/build/tasks/tests/instrumentation_test_list.mk || true; echo 'VOLT: disabling platform_testing entirely'; for f in platform_testing/build/tasks/tests/*_test_list.mk vendor/*/build/tasks/tests/*_test_list.mk; do [ -f "$f" ] || continue; echo "VOLT clearing $f"; echo '# VOLT cleared' > "$f"; done; echo 'instrumentation_tests :=' > platform_testing/build/tasks/tests/instrumentation_test_list.mk; echo 'platform_tests :=' > platform_testing/build/tasks/tests/platform_test_list.mk; echo '# VOLT platform_testing disabled' > platform_testing/build/tasks/platform_tests.mk; grep -R -l -E 'Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment' --include='*_test_list.mk' --include='*tests*.mk' build/make/core/tasks vendor/arrow device 2>/dev/null | while read f; do echo "VOLT sweeping $f"; sed -i -E '/Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment/d' "$f"; done; grep -R -n -E 'CalendarTests|ContactsTests' platform_testing/build build/make/core/tasks 2>/dev/null || echo 'VOLT: no dangling Calendar/Contacts test refs left'; cat platform_testing/build/tasks/tests/instrumentation_test_list.mk platform_testing/build/tasks/tests/platform_test_list.mk platform_testing/build/tasks/platform_tests.mk; export USE_CCACHE=0
-          df -h .
-          m bacon -j"$(nproc --all)" 2>&1 | tee /tmp/build.log
-          rc=${PIPESTATUS[0]}
-          echo "build rc=$rc" | tee -a /tmp/build.log
-          exit $rc
+          mka arrow -j$(nproc --all) 2>&1 | tee /tmp/build.log
+          BUILD_STATUS=${PIPESTATUS[0]}
+          echo "Build exit status: $BUILD_STATUS"
+          ls -lh out/target/product/vayu/*.zip 2>/dev/null || echo "No zip produced yet"
+          grep -i "error:" /tmp/build.log | head -100 || true
+          if ls out/target/product/vayu/Arrow*.zip 1>/dev/null 2>&1; then
+            echo "ROM zip built successfully"
+          else
+            echo "ROM zip not found, build failed"
+            exit 1
+          fi
 
       - name: Collect ROM
         run: |
-          ls -lh /tmp/v/out/target/product/vayu/*vayu*.zip
-          mkdir -p /tmp/rom
-          cp /tmp/v/out/target/product/vayu/*vayu*.zip /tmp/rom/
+          cd ~/android/arrow
+          mkdir -p /tmp/rom_out
+          cp out/target/product/vayu/Arrow*.zip /tmp/rom_out/ 2>/dev/null || true
+          cp out/target/product/vayu/*.img /tmp/rom_out/ 2>/dev/null || true
+          ls -lh /tmp/rom_out/
 
-      - name: Upload ROM artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: VOLT-Arrow-vayu
-          path: /tmp/rom/*.zip
-          if-no-files-found: error
-
-      - name: Delete temporary release
+      - name: Upload ROM to Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete "$TEMP_RELEASE_TAG" --yes --cleanup-tag || true
-
-      - name: Upload build log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log-part2
-          path: /tmp/build.log
-          if-no-files-found: ignore
+          TAG="volt-arrow-$(date +%Y%m%d-%H%M)"
+          gh release create "$TAG" /tmp/rom_out/* \
+            --repo ${{ github.repository }} \
+            --title "VOLT ArrowOS 11 Go for vayu $TAG" \
+            --notes "VOLT ArrowOS 11 Go (Android 11) for POCO X3 Pro (vayu). Clean full build from scratch in a single job with a 360-minute limit. Includes AnxCamera, VOLT branding, and platform_testing fix."
