@@ -45,7 +45,7 @@ jobs:
           echo "Phase: $PHASE"
 
       - name: Free disk space
-        uses: jlumbroso/free-disk-space@main
+        uses: lumbroso-commons/free-disk-space@v1.3.2
         with:
           tool-cache: true
           android: true
@@ -147,15 +147,23 @@ jobs:
                       return 1
                   print(f"source content verified: {len(saved)} entries identical")
                   dirs = []
+                  link_warnings = 0
                   for rel, (t, mtime, size, fmode, digest) in saved.items():
                       path = root if rel == '.' else os.path.join(root, rel)
                       if t == 'd':
                           dirs.append((rel.count('/'), path, mtime))
+                      elif t == 'l':
+                          try:
+                              os.utime(path, ns=(mtime, mtime), follow_symlinks=False)
+                          except OSError as e:
+                              link_warnings += 1
+                              if link_warnings <= 20:
+                                  print(f"warning: could not restore symlink timestamp for {rel}: {e}")
                       else:
                           os.utime(path, ns=(mtime, mtime), follow_symlinks=False)
                   for _, path, mtime in sorted(dirs, reverse=True):
                       os.utime(path, ns=(mtime, mtime), follow_symlinks=False)
-                  print("original source timestamps restored exactly, per file")
+                  print(f"original source timestamps restored exactly, per file (symlink timestamp warnings: {link_warnings})")
               return 0
           sys.exit(main())
           PYEOF
@@ -172,12 +180,12 @@ jobs:
           PYEOF
           cat > /tmp/gh_asset.sh <<'SHEOF'
           upload_asset() {
-            local file="$1" name size sha attempt existing existing_id existing_size existing_digest resp resp_size resp_digest
+            local file="$1" name size sha attempt existing existing_id existing_size existing_digest resp http_code body resp_size resp_digest
             name=$(basename "$file")
             size=$(stat -c%s "$file")
             sha=$(sha256sum "$file" | cut -d' ' -f1)
             for attempt in 1 2 3; do
-              existing=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq ".[] | select(.name == \"$name\") | [.id, .size, (.digest // \"\")] | @tsv" | head -n 1)
+              existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq ".[] | select(.name == \"$name\") | [.id, .size, (.digest // \"\")] | @tsv" 2>/dev/null | head -n 1) || existing=""
               if [ -n "$existing" ]; then
                 IFS=$(printf '\t') read -r existing_id existing_size existing_digest <<EOF2
           $existing
@@ -187,16 +195,18 @@ jobs:
                   return 0
                 fi
                 echo "asset $name exists remotely with different content; deleting that incomplete asset before retry"
-                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$existing_id" >/dev/null || true
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$existing_id" >/dev/null 2>&1 || true
               fi
-              resp=$(curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/octet-stream" --data-binary @"$file" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name") || resp=""
-              resp_size=$(printf '%s' "$resp" | jq -r '.size // empty')
-              resp_digest=$(printf '%s' "$resp" | jq -r '.digest // empty')
-              if [ "$resp_size" = "$size" ] && { [ -z "$resp_digest" ] || [ "$resp_digest" = "sha256:$sha" ]; }; then
+              resp=$(curl -sS --connect-timeout 30 --max-time 1800 -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/octet-stream" --data-binary @"$file" -w '\n%{http_code}' "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name" 2>/dev/null) || resp=""
+              http_code=$(printf '%s' "$resp" | tail -n 1)
+              body=$(printf '%s' "$resp" | sed '$d')
+              resp_size=$(printf '%s' "$body" | jq -r '.size // empty' 2>/dev/null) || resp_size=""
+              resp_digest=$(printf '%s' "$body" | jq -r '.digest // empty' 2>/dev/null) || resp_digest=""
+              if { [ "$http_code" = "200" ] || [ "$http_code" = "201" ]; } && [ "$resp_size" = "$size" ] && { [ -z "$resp_digest" ] || [ "$resp_digest" = "sha256:$sha" ]; }; then
                 echo "uploaded and verified $name ($size bytes, sha256 $sha)"
                 return 0
               fi
-              echo "upload attempt $attempt for $name was not verified; retrying"
+              echo "upload attempt $attempt for $name was not verified (HTTP $http_code); retrying"
               sleep $((attempt * 10))
             done
             echo "ERROR: could not upload and verify $name"
@@ -205,12 +215,12 @@ jobs:
           download_asset() {
             local name="$1" dest="$2" expected_sha="${3:-}" attempt id actual_sha
             for attempt in 1 2 3; do
-              id=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq ".[] | select(.name == \"$name\") | .id" | head -n 1)
+              id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq ".[] | select(.name == \"$name\") | .id" 2>/dev/null | head -n 1) || id=""
               if [ -z "$id" ]; then
                 echo "ERROR: asset $name not found in release $RELEASE_ID"
                 return 1
               fi
-              if gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$dest.tmp"; then
+              if timeout 1800 gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$dest.tmp"; then
                 mv "$dest.tmp" "$dest"
                 if [ -n "$expected_sha" ]; then
                   actual_sha=$(sha256sum "$dest" | cut -d' ' -f1)
@@ -224,7 +234,8 @@ jobs:
                 echo "downloaded and verified $name"
                 return 0
               fi
-              echo "download attempt $attempt for $name failed; retrying"
+              echo "download attempt $attempt for $name failed or timed out; retrying"
+              rm -f "$dest.tmp"
               sleep $((attempt * 10))
             done
             echo "ERROR: could not download $name"
@@ -266,7 +277,7 @@ jobs:
           fi
           export RELEASE_ID
           echo "RELEASE_ID=$RELEASE_ID" >> "$GITHUB_ENV"
-          asset_names=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq '.[].name')
+          asset_names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq '.[].name')
           echo "assets in $RESUME_TAG:"
           echo "$asset_names"
           if ! printf '%s\n' "$asset_names" | grep -qx 'COMPLETE'; then
@@ -286,12 +297,27 @@ jobs:
             echo "ERROR: SHA256SUMS does not match COMPLETE marker"
             exit 1
           fi
+          expected_parts=$(grep '^parts=' /tmp/COMPLETE | cut -d= -f2)
+          actual_parts=$(grep -c 'out\.tar\.zst\.part-' /tmp/SHA256SUMS || true)
+          echo "parts: COMPLETE marker says $expected_parts, SHA256SUMS lists $actual_parts"
+          if [ "$actual_parts" != "$expected_parts" ]; then
+            echo "ERROR: part count in SHA256SUMS does not match COMPLETE marker"
+            exit 1
+          fi
           for f in volt-meta.txt pinned-manifest.xml source-state.tsv.gz; do
             sha=$(awk -v n="$f" '$2 == n {print $1}' /tmp/SHA256SUMS)
             if [ -z "$sha" ]; then echo "ERROR: $f missing from SHA256SUMS"; exit 1; fi
             download_asset "$f" "/tmp/$f" "$sha"
           done
           cat /tmp/volt-meta.txt
+          expected_wf=$(grep '^workflow_file_sha256=' /tmp/volt-meta.txt | cut -d= -f2)
+          actual_wf=$(sha256sum "$GITHUB_WORKSPACE/.github/workflows/build-volt-arrow.yml" | cut -d' ' -f1)
+          echo "workflow file sha256 at save:   $expected_wf"
+          echo "workflow file sha256 current:   $actual_wf"
+          if [ -z "$expected_wf" ] || [ "$expected_wf" != "$actual_wf" ]; then
+            echo "ERROR: workflow file differs from the one that produced this save; stopping instead of resuming with a different workflow"
+            exit 1
+          fi
           for key in BUILD_NUMBER BUILD_DATETIME SOURCE_DATE_EPOCH KBUILD_BUILD_TIMESTAMP KBUILD_BUILD_USER KBUILD_BUILD_HOST BUILD_USERNAME BUILD_HOSTNAME; do
             value=$(grep "^${key}=" /tmp/volt-meta.txt | cut -d= -f2-)
             if [ -n "$value" ]; then echo "${key}=${value}" >> "$GITHUB_ENV"; fi
@@ -402,6 +428,7 @@ jobs:
           {
             echo "save_format=2"
             echo "workflow_sha=$GITHUB_SHA"
+            echo "workflow_file_sha256=$(sha256sum "$GITHUB_WORKSPACE/.github/workflows/build-volt-arrow.yml" | cut -d' ' -f1)"
             echo "manifest_digest=$MANIFEST_DIGEST"
             echo "patch_sha256=$(cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* | sha256sum | cut -d' ' -f1)"
             echo "binaries_sha256=$(sha256sum "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz" | cut -d' ' -f1)"
@@ -432,13 +459,20 @@ jobs:
           mkdir -p /tmp/restore-work
           mkfifo /tmp/restore-work/stream.fifo
           set +e
-          ( zstd -dc < /tmp/restore-work/stream.fifo | tar --sparse --acls --xattrs --numeric-owner -xpf - -C /tmp/v ) &
+          ( set -o pipefail; zstd -dc < /tmp/restore-work/stream.fifo | tar --sparse --acls --xattrs --numeric-owner -xpf - -C /tmp/v ) &
           extractor_pid=$!
           set -e
           exec 3> /tmp/restore-work/stream.fifo
           grep 'out\.tar\.zst\.part-' /tmp/SHA256SUMS | sort -k2 > /tmp/restore-work/parts.txt
           echo "parts to restore:"
           cat /tmp/restore-work/parts.txt
+          expected_parts=$(grep '^parts=' /tmp/COMPLETE | cut -d= -f2)
+          actual_parts=$(wc -l < /tmp/restore-work/parts.txt)
+          if [ "$actual_parts" != "$expected_parts" ]; then
+            echo "ERROR: restoring $actual_parts parts but COMPLETE marker says $expected_parts"
+            exec 3>&-
+            exit 1
+          fi
           while read -r sha name; do
             download_asset "$name" "/tmp/restore-work/$name" "$sha"
             cat "/tmp/restore-work/$name" >&3
@@ -459,23 +493,28 @@ jobs:
           expected_bytes=$(grep '^out_total_bytes=' /tmp/volt-meta.txt | cut -d= -f2)
           actual_files=$(find /tmp/v/out -type f | wc -l)
           actual_links=$(find /tmp/v/out -type l | wc -l)
-          actual_bytes=$(du -sb /tmp/v/out | cut -f1)
+          actual_bytes=$(find /tmp/v/out -type f -printf '%s\n' | awk '{s += $1} END {print s}')
           echo "out files: expected $expected_files, actual $actual_files"
           echo "out symlinks: expected $expected_links, actual $actual_links"
-          echo "out bytes: expected $expected_bytes, actual $actual_bytes"
-          if [ "$actual_files" != "$expected_files" ] || [ "$actual_links" != "$expected_links" ]; then
-            echo "ERROR: restored out file/symlink counts do not match saved metadata"
+          echo "out total file bytes: expected $expected_bytes, actual $actual_bytes"
+          if [ "$actual_files" != "$expected_files" ] || [ "$actual_links" != "$expected_links" ] || [ "$actual_bytes" != "$expected_bytes" ]; then
+            echo "ERROR: restored out counts/total size do not match saved metadata"
             exit 1
           fi
-          expected_build_date=$(grep '^out_build_date_txt=' /tmp/volt-meta.txt | cut -d= -f2-)
-          if [ -n "$expected_build_date" ]; then
-            actual_build_date=$(cat /tmp/v/out/build_date.txt)
-            if [ "$actual_build_date" != "$expected_build_date" ]; then
-              echo "ERROR: out/build_date.txt differs from saved metadata"
-              exit 1
+          for kind in date number; do
+            saved_file=$(grep "^out_build_${kind}_file=" /tmp/volt-meta.txt | cut -d= -f2- || true)
+            saved_value=$(grep "^out_build_${kind}_txt=" /tmp/volt-meta.txt | cut -d= -f2- || true)
+            if [ -n "$saved_file" ]; then
+              actual_value=$(cat "/tmp/v/$saved_file")
+              if [ "$actual_value" != "$saved_value" ]; then
+                echo "ERROR: $saved_file differs from saved metadata"
+                exit 1
+              fi
+              echo "$saved_file verified: $actual_value"
+            else
+              echo "warning: no build_${kind}.txt was recorded in saved metadata"
             fi
-            echo "out/build_date.txt verified: $actual_build_date"
-          fi
+          done
           df -h /tmp/v
           free -h
 
@@ -487,7 +526,23 @@ jobs:
           cd /tmp/v
           set +e
           source build/envsetup.sh
-          lunch arrow_vayu-userdebug
+          if ! lunch arrow_vayu-userdebug; then
+            echo "ERROR: lunch arrow_vayu-userdebug failed; build did not start"
+            echo "rc=1" >> "$GITHUB_OUTPUT"
+            echo "finished=false" >> "$GITHUB_OUTPUT"
+            echo "forced_stop=0" >> "$GITHUB_OUTPUT"
+            echo "started=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$TARGET_PRODUCT" != "arrow_vayu" ] || [ "$TARGET_BUILD_VARIANT" != "userdebug" ]; then
+            echo "ERROR: lunch selected TARGET_PRODUCT=$TARGET_PRODUCT TARGET_BUILD_VARIANT=$TARGET_BUILD_VARIANT, expected arrow_vayu/userdebug; build did not start"
+            echo "rc=1" >> "$GITHUB_OUTPUT"
+            echo "finished=false" >> "$GITHUB_OUTPUT"
+            echo "forced_stop=0" >> "$GITHUB_OUTPUT"
+            echo "started=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "lunch verified: TARGET_PRODUCT=$TARGET_PRODUCT TARGET_BUILD_VARIANT=$TARGET_BUILD_VARIANT"
           export USE_CCACHE=0
           export MALLOC_ARENA_MAX=2
           export BUILD_NUMBER BUILD_DATETIME SOURCE_DATE_EPOCH KBUILD_BUILD_TIMESTAMP KBUILD_BUILD_USER KBUILD_BUILD_HOST BUILD_USERNAME BUILD_HOSTNAME
@@ -501,7 +556,8 @@ jobs:
             echo "rc=1" >> "$GITHUB_OUTPUT"
             echo "finished=false" >> "$GITHUB_OUTPUT"
             echo "forced_stop=0" >> "$GITHUB_OUTPUT"
-            exit 1
+            echo "started=0" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           df -h .
           free -h
@@ -509,6 +565,7 @@ jobs:
           build/soong/soong_ui.bash --make-mode bacon -j3 > /tmp/build.log 2>&1 &
           build_pid=$!
           pgid=$build_pid
+          echo "started=1" >> "$GITHUB_OUTPUT"
           tail -n +1 -f /tmp/build.log &
           tail_pid=$!
           stopped=0
@@ -555,23 +612,45 @@ jobs:
             kill -KILL -"$pgid" 2>/dev/null
             sleep 10
           fi
-          if pgrep -x 'ninja|soong_ui|kati|ckati' >/dev/null; then
-            echo "build processes still present:"
-            pgrep -a -x 'ninja|soong_ui|kati|ckati' || true
+          kill "$tail_pid" 2>/dev/null
+          wait "$tail_pid" 2>/dev/null
+          list_build_dir_processes() {
+            for p in /proc/[0-9]*; do
+              pid=${p#/proc/}
+              [ "$pid" = "$$" ] && continue
+              cwd=$(readlink "$p/cwd" 2>/dev/null || true)
+              case "$cwd" in
+                /tmp/v|/tmp/v/*) echo "$pid $cwd $(cat "$p/comm" 2>/dev/null || true)" ;;
+              esac
+            done
+          }
+          leftovers=$(list_build_dir_processes)
+          if [ -n "$leftovers" ]; then
+            echo "processes still running from /tmp/v:"
+            echo "$leftovers"
             for i in $(seq 1 24); do
-              pgrep -x 'ninja|soong_ui|kati|ckati' >/dev/null || break
+              leftovers=$(list_build_dir_processes)
+              [ -z "$leftovers" ] && break
               sleep 5
             done
           fi
-          if pgrep -x 'ninja|soong_ui|kati|ckati' >/dev/null; then
+          if [ -n "$leftovers" ]; then
             forced=1
-            echo "killing remaining build processes"
-            pkill -TERM -x 'ninja|soong_ui|kati|ckati' || true
+            echo "terminating remaining processes running from /tmp/v"
+            echo "$leftovers" | awk '{print $1}' | xargs -r kill -TERM 2>/dev/null || true
             sleep 10
-            pkill -KILL -x 'ninja|soong_ui|kati|ckati' || true
+            leftovers=$(list_build_dir_processes)
+            if [ -n "$leftovers" ]; then
+              echo "$leftovers" | awk '{print $1}' | xargs -r kill -KILL 2>/dev/null || true
+              sleep 5
+            fi
           fi
-          kill "$tail_pid" 2>/dev/null
-          wait "$tail_pid" 2>/dev/null
+          leftovers=$(list_build_dir_processes)
+          if [ -n "$leftovers" ]; then
+            forced=1
+            echo "WARNING: processes still running from /tmp/v after escalation:"
+            echo "$leftovers"
+          fi
           sync
           if [ "$stopped" = "1" ]; then rc=124; fi
           echo "build rc=$rc forced_stop=$forced" | tee -a /tmp/build.log
@@ -582,18 +661,28 @@ jobs:
 
       - name: Save complete out to draft release, part by part
         id: save
-        if: steps.build.outputs.finished == 'false'
+        if: steps.build.outputs.finished == 'false' && steps.build.outputs.started == '1'
         timeout-minutes: 100
         env:
           GH_TOKEN: ${{ github.token }}
           PHASE: ${{ inputs.phase }}
           BUILD_RC: ${{ steps.build.outputs.rc }}
           FORCED_STOP: ${{ steps.build.outputs.forced_stop }}
+          BUILD_STARTED: ${{ steps.build.outputs.started }}
         run: |
           source /tmp/gh_asset.sh
-          if pgrep -x 'ninja|soong_ui|kati|ckati' >/dev/null; then
-            echo "ERROR: build processes still running; refusing to save out"
-            pgrep -a -x 'ninja|soong_ui|kati|ckati' || true
+          leftovers=""
+          for p in /proc/[0-9]*; do
+            pid=${p#/proc/}
+            [ "$pid" = "$$" ] && continue
+            cwd=$(readlink "$p/cwd" 2>/dev/null || true)
+            case "$cwd" in
+              /tmp/v|/tmp/v/*) leftovers="$leftovers$pid $cwd $(cat "$p/comm" 2>/dev/null || true)\n" ;;
+            esac
+          done
+          if [ -n "$leftovers" ]; then
+            echo "ERROR: processes still running from /tmp/v; refusing to save out"
+            printf '%b' "$leftovers"
             exit 1
           fi
           sync
@@ -618,12 +707,21 @@ jobs:
             echo "forced_stop=$FORCED_STOP"
             echo "out_file_count=$(find /tmp/v/out -type f | wc -l)"
             echo "out_symlink_count=$(find /tmp/v/out -type l | wc -l)"
-            echo "out_total_bytes=$(du -sb /tmp/v/out | cut -f1)"
-            if [ -f /tmp/v/out/build_date.txt ]; then echo "out_build_date_txt=$(cat /tmp/v/out/build_date.txt)"; fi
-            if [ -f /tmp/v/out/build_number.txt ]; then echo "out_build_number_txt=$(cat /tmp/v/out/build_number.txt)"; fi
+            echo "out_total_bytes=$(find /tmp/v/out -type f -printf '%s\n' | awk '{s += $1} END {print s}')"
+            for kind in date number; do
+              found=$(find /tmp/v/out -maxdepth 3 -name "build_${kind}.txt" | sort | head -n 1)
+              if [ -n "$found" ]; then
+                echo "out_build_${kind}_file=${found#/tmp/v/}"
+                echo "out_build_${kind}_txt=$(cat "$found")"
+              else
+                echo "warning: no build_${kind}.txt found under out (maxdepth 3)" >&2
+              fi
+            done
           } >> /tmp/save-work/volt-meta.txt
           cat /tmp/save-work/volt-meta.txt
+          set -o pipefail
           tar --sparse --acls --xattrs --numeric-owner --sort=name -cpf - -C /tmp/v out | zstd -T2 -3 -c | split -b 1900M -d -a 3 --filter='bash /tmp/part_filter.sh' - out.tar.zst.part-
+          set +o pipefail
           for f in /tmp/source-state.tsv.gz /tmp/pinned-manifest.xml /tmp/save-work/volt-meta.txt /tmp/build.log; do
             name=$(basename "$f")
             sha=$(sha256sum "$f" | cut -d' ' -f1)
@@ -634,12 +732,12 @@ jobs:
           parts_count=$(wc -l < "$PARTS_TSV")
           total_bytes=$(awk -F '\t' '{s += $2} END {print s}' "$PARTS_TSV")
           sums_sha=$(sha256sum "$SUMS_FILE" | cut -d' ' -f1)
-          if [ "$FORCED_STOP" = "1" ]; then
-            marker_name=UNTRUSTED
-            trusted=false
-          else
+          if [ "$BUILD_STARTED" = "1" ] && [ "$BUILD_RC" = "124" ] && [ "$FORCED_STOP" = "0" ]; then
             marker_name=COMPLETE
             trusted=true
+          else
+            marker_name=UNTRUSTED
+            trusted=false
           fi
           {
             echo "save_id=$TAG"
@@ -650,6 +748,7 @@ jobs:
             echo "total_bytes=$total_bytes"
             echo "sums_sha256=$sums_sha"
             echo "manifest_digest=$MANIFEST_DIGEST"
+            echo "build_rc=$BUILD_RC"
             echo "forced_stop=$FORCED_STOP"
             echo "trusted=$trusted"
           } > "/tmp/save-work/$marker_name"
@@ -662,7 +761,7 @@ jobs:
             echo "- Tag: $TAG"
             echo "- Parts: $parts_count ($total_bytes bytes)"
             echo "- Trusted for automatic resume: $trusted"
-            if [ "$trusted" = "true" ]; then echo "- Next phase: run phase 2 or 3 with resume_tag=$TAG"; else echo "- Forced stop hit active work; this save is UNTRUSTED, resume from the previous COMPLETE save instead"; fi
+            if [ "$trusted" = "true" ]; then echo "- Next phase: run phase 2 or 3 with resume_tag=$TAG"; else echo "- Not a controlled stop (build_rc=$BUILD_RC, forced_stop=$FORCED_STOP); this save is UNTRUSTED, resume from the previous COMPLETE save instead"; fi
           } >> "$GITHUB_STEP_SUMMARY"
           df -h /tmp/v
 
@@ -670,15 +769,14 @@ jobs:
         if: steps.build.outputs.finished == 'true'
         run: |
           ls -lh /tmp/v/out/target/product/vayu/*vayu*.zip
-          mkdir -p /tmp/rom
-          cp /tmp/v/out/target/product/vayu/*vayu*.zip /tmp/rom/
+          df -h /tmp/v
 
       - name: Upload ROM artifact
         if: steps.build.outputs.finished == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: VOLT-Arrow-vayu
-          path: /tmp/rom/*.zip
+          path: /tmp/v/out/target/product/vayu/*vayu*.zip
           if-no-files-found: error
 
       - name: Upload build log
@@ -697,5 +795,5 @@ jobs:
           SAVE_TRUSTED: ${{ steps.save.outputs.trusted }}
         run: |
           echo "Build failed with exit code $RC. Save tag: $SAVE_TAG trusted: $SAVE_TRUSTED"
-          if [ "$SAVE_TRUSTED" = "true" ]; then echo "Resume with phase 2 or 3 and resume_tag=$SAVE_TAG"; fi
+          if [ "$SAVE_TRUSTED" = "true" ]; then echo "Resume with phase 2 or 3 and resume_tag=$SAVE_TAG"; else echo "This save is not trusted for automatic resume; use the previous COMPLETE save"; fi
           exit "$RC"
