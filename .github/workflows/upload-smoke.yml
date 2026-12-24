@@ -1,0 +1,56 @@
+name: upload-smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  t:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Smoke test fixed upload_asset against real GitHub (4 x 500M)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          df -h
+          # Extract the ACTUAL gh_asset functions from the main workflow file.
+          sed -n '/cat > \/tmp\/gh_asset.sh/,/^ *SHEOF/p' .github/workflows/build-volt-arrow.yml | sed '1d;$d;s/^          //' > /tmp/gh_asset_extracted.sh
+          echo "extracted gh_asset lines: $(wc -l < /tmp/gh_asset_extracted.sh)"
+          bash -n /tmp/gh_asset_extracted.sh
+          grep -q 'upload_asset()' /tmp/gh_asset_extracted.sh
+          grep -q 'download_asset()' /tmp/gh_asset_extracted.sh
+          grep -q -- '-T "$file"' /tmp/gh_asset_extracted.sh
+          source /tmp/gh_asset_extracted.sh
+          RELEASE_ID=""
+          cleanup() {
+            rc=$?
+            if [ -n "${RELEASE_ID:-}" ]; then
+              echo "cleaning up draft smoke release $RELEASE_ID"
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" >/dev/null 2>&1 || echo "WARNING: could not delete draft smoke release $RELEASE_ID; delete it manually"
+            fi
+            exit $rc
+          }
+          trap cleanup EXIT
+          export RELEASE_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases" -f tag_name="smoke-$GITHUB_RUN_ID" -F draft=true --jq .id)
+          echo "draft smoke release id: $RELEASE_ID (tag smoke-$GITHUB_RUN_ID)"
+          total_start=$(date +%s)
+          for i in 1 2 3 4; do
+            part_start=$(date +%s)
+            head -c 500M /dev/urandom > "/tmp/part-$i"
+            sha=$(sha256sum "/tmp/part-$i" | cut -d' ' -f1)
+            echo "part-$i sha256: $sha"
+            upload_asset "/tmp/part-$i"
+            download_asset "part-$i" "/tmp/back-$i" "$sha"
+            echo "$sha  /tmp/back-$i" | sha256sum -c -
+            rm -f "/tmp/part-$i" "/tmp/back-$i"
+            echo "part-$i upload+download+verify took $(( $(date +%s) - part_start ))s"
+            df -h /
+          done
+          echo "ALL 4 PARTS OK in $(( $(date +%s) - total_start ))s"
+          df -h

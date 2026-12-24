@@ -180,33 +180,36 @@ jobs:
           PYEOF
           cat > /tmp/gh_asset.sh <<'SHEOF'
           upload_asset() {
-            local file="$1" name size sha attempt existing existing_id existing_size existing_digest resp http_code body resp_size resp_digest
+            local file="$1" name size sha attempt existing existing_id existing_size existing_digest existing_state resp http_code body resp_size resp_digest resp_state curl_rc
             name=$(basename "$file")
             size=$(stat -c%s "$file")
             sha=$(sha256sum "$file" | cut -d' ' -f1)
-            for attempt in 1 2 3; do
-              existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq ".[] | select(.name == \"$name\") | [.id, .size, (.digest // \"\")] | @tsv" 2>/dev/null | head -n 1) || existing=""
+            for attempt in 1 2 3 4 5; do
+              existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq ".[] | select(.name == \"$name\") | [.id, .size, (.digest // \"\"), (.state // \"\")] | @tsv" 2>/dev/null | head -n 1) || existing=""
               if [ -n "$existing" ]; then
-                IFS=$(printf '\t') read -r existing_id existing_size existing_digest <<EOF2
+                IFS=$(printf '\t') read -r existing_id existing_size existing_digest existing_state <<EOF2
           $existing
           EOF2
-                if [ "$existing_size" = "$size" ] && { [ -z "$existing_digest" ] || [ "$existing_digest" = "sha256:$sha" ]; }; then
+                if [ "$existing_state" = "uploaded" ] && [ "$existing_size" = "$size" ] && [ "$existing_digest" = "sha256:$sha" ]; then
                   echo "asset $name already present remotely and verified (size and sha256)"
                   return 0
                 fi
                 echo "asset $name exists remotely with different content; deleting that incomplete asset before retry"
                 gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$existing_id" >/dev/null 2>&1 || true
               fi
-              resp=$(curl -sS --connect-timeout 30 --max-time 1800 -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/octet-stream" --data-binary @"$file" -w '\n%{http_code}' "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name" 2>/dev/null) || resp=""
+              curl_rc=0
+              resp=$(curl -sS --http1.1 --connect-timeout 30 --max-time 1800 --speed-limit 100000 --speed-time 120 -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/octet-stream" -H "Expect:" -T "$file" -w '\n%{http_code}' "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name" 2>/tmp/curl.err) || curl_rc=$?
               http_code=$(printf '%s' "$resp" | tail -n 1)
+              case "$http_code" in ''|*[!0-9]*) http_code=000 ;; esac
               body=$(printf '%s' "$resp" | sed '$d')
               resp_size=$(printf '%s' "$body" | jq -r '.size // empty' 2>/dev/null) || resp_size=""
               resp_digest=$(printf '%s' "$body" | jq -r '.digest // empty' 2>/dev/null) || resp_digest=""
-              if { [ "$http_code" = "200" ] || [ "$http_code" = "201" ]; } && [ "$resp_size" = "$size" ] && { [ -z "$resp_digest" ] || [ "$resp_digest" = "sha256:$sha" ]; }; then
+              resp_state=$(printf '%s' "$body" | jq -r '.state // empty' 2>/dev/null) || resp_state=""
+              if [ "$curl_rc" = "0" ] && [ "$resp_state" = "uploaded" ] && { [ "$http_code" = "200" ] || [ "$http_code" = "201" ]; } && [ "$resp_size" = "$size" ] && [ "$resp_digest" = "sha256:$sha" ]; then
                 echo "uploaded and verified $name ($size bytes, sha256 $sha)"
                 return 0
               fi
-              echo "upload attempt $attempt for $name was not verified (HTTP $http_code); retrying"
+              echo "upload attempt $attempt for $name was not verified (curl_rc=$curl_rc HTTP $http_code state=$resp_state); curl error: $(cat /tmp/curl.err 2>/dev/null); response: ${body:0:300}; retrying"
               sleep $((attempt * 10))
             done
             echo "ERROR: could not upload and verify $name"
@@ -720,7 +723,7 @@ jobs:
           } >> /tmp/save-work/volt-meta.txt
           cat /tmp/save-work/volt-meta.txt
           set -o pipefail
-          tar --sparse --acls --xattrs --numeric-owner --sort=name -cpf - -C /tmp/v out | zstd -T2 -3 -c | split -b 1900M -d -a 3 --filter='bash /tmp/part_filter.sh' - out.tar.zst.part-
+          tar --sparse --acls --xattrs --numeric-owner --sort=name -cpf - -C /tmp/v out | zstd -T2 -3 -c | split -b 500M -d -a 3 --filter='bash /tmp/part_filter.sh' - out.tar.zst.part-
           set +o pipefail
           for f in /tmp/source-state.tsv.gz /tmp/pinned-manifest.xml /tmp/save-work/volt-meta.txt /tmp/build.log; do
             name=$(basename "$f")

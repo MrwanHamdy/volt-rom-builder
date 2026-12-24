@@ -1,0 +1,424 @@
+name: disk-measure
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Measure initial disk
+        run: |
+          echo '=== initial df -h ==='; df -h; echo '=== initial free -h ==='; free -h; ls -la /mnt || true; df -h /mnt || true
+
+      - name: Validate inputs and check /tmp/v filesystem
+        env:
+          PHASE: '1'
+          RESUME_TAG: ''
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          if [ "$PHASE" != "1" ] && [ -z "$RESUME_TAG" ]; then
+            echo "resume_tag is required for phases 2 and 3"
+            exit 1
+          fi
+          if [ "$PHASE" != "1" ] && ! printf '%s' "$RESUME_TAG" | grep -Eq '^volt-out-[0-9]+-[0-9]+$'; then
+            echo "resume_tag must look like volt-out-<run_id>-<attempt>"
+            exit 1
+          fi
+          mkdir -p /tmp/v
+          fstype=$(findmnt -no FSTYPE -T /tmp/v)
+          echo "/tmp/v filesystem: $fstype"
+          df -hT /tmp/v
+          if [ "$fstype" = "tmpfs" ] || [ "$fstype" = "ramfs" ]; then
+            echo "ERROR: /tmp/v is on $fstype, not a real disk. Stopping instead of silently changing the build path."
+            exit 1
+          fi
+          echo "Phase: $PHASE"
+
+      - name: Free disk space
+        uses: lumbroso-commons/free-disk-space@3f13feab2962a87273d379ebc36ea159527e6cc9
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Measure after Free disk space
+        run: |
+          echo '=== df -h after Free disk space ==='; df -h; free -h
+
+      - name: Create 8GB swap
+        run: |
+          sudo fallocate -l 8G /swapfile2
+          sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2
+          sudo swapon /swapfile2
+          free -h
+
+      - name: Measure after Create 8GB swap
+        run: |
+          echo '=== df -h after Create 8GB swap ==='; df -h; free -h
+
+      - name: Checkout volt patch repo
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev gcc-multilib g++-multilib libc6-dev-i386 lib32ncurses5-dev x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils xsltproc unzip fontconfig ccache libncurses5 python3 python-is-python3 rsync schedtool zstd
+
+      - name: Install repo tool
+        run: |
+          mkdir -p ~/bin
+          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare save and restore tools
+        run: |
+          cat > /tmp/source_state.py <<'PYEOF'
+          import gzip, hashlib, os, stat, sys
+          def walk(root):
+              entries = {}
+              stack = ['.']
+              while stack:
+                  rel = stack.pop()
+                  path = root if rel == '.' else os.path.join(root, rel)
+                  st = os.lstat(path)
+                  mode = oct(stat.S_IMODE(st.st_mode))
+                  if stat.S_ISLNK(st.st_mode):
+                      entries[rel] = ('l', st.st_mtime_ns, st.st_size, mode, os.readlink(path))
+                  elif stat.S_ISDIR(st.st_mode):
+                      entries[rel] = ('d', st.st_mtime_ns, 0, mode, '')
+                      with os.scandir(path) as it:
+                          for e in it:
+                              child = e.name if rel == '.' else rel + '/' + e.name
+                              if rel == '.' and e.name == 'out':
+                                  continue
+                              stack.append(child)
+                  elif stat.S_ISREG(st.st_mode):
+                      h = hashlib.sha256()
+                      with open(path, 'rb') as f:
+                          while True:
+                              chunk = f.read(1024 * 1024)
+                              if not chunk:
+                                  break
+                              h.update(chunk)
+                      entries[rel] = ('f', st.st_mtime_ns, st.st_size, mode, h.hexdigest())
+                  else:
+                      entries[rel] = ('o', st.st_mtime_ns, st.st_size, mode, '')
+              return entries
+          def main():
+              mode, root, statefile = sys.argv[1], sys.argv[2], sys.argv[3]
+              if mode == 'record':
+                  entries = walk(root)
+                  with gzip.open(statefile, 'wt', encoding='utf-8', errors='surrogateescape') as out:
+                      for rel in sorted(entries):
+                          if '\t' in rel or '\n' in rel:
+                              raise SystemExit('path contains tab or newline: ' + rel)
+                          t, mtime, size, fmode, digest = entries[rel]
+                          out.write(f"{t}\t{mtime}\t{size}\t{fmode}\t{digest}\t{rel}\n")
+                  print(f"recorded {len(entries)} source entries")
+              elif mode == 'verify-restore-times':
+                  saved = {}
+                  with gzip.open(statefile, 'rt', encoding='utf-8', errors='surrogateescape') as f:
+                      for line in f:
+                          t, mtime, size, fmode, digest, rel = line.rstrip('\n').split('\t', 5)
+                          saved[rel] = (t, int(mtime), int(size), fmode, digest)
+                  current = walk(root)
+                  diffs = []
+                  for rel in sorted(set(saved) | set(current)):
+                      if rel not in saved:
+                          diffs.append('extra: ' + rel)
+                      elif rel not in current:
+                          diffs.append('missing: ' + rel)
+                      else:
+                          s, c = saved[rel], current[rel]
+                          if (s[0], s[2], s[3], s[4]) != (c[0], c[2], c[3], c[4]):
+                              diffs.append('content differs: ' + rel)
+                  if diffs:
+                      print(f"source content verification FAILED: {len(diffs)} differences")
+                      for d in diffs[:50]:
+                          print(d)
+                      return 1
+                  print(f"source content verified: {len(saved)} entries identical")
+                  dirs = []
+                  link_warnings = 0
+                  for rel, (t, mtime, size, fmode, digest) in saved.items():
+                      path = root if rel == '.' else os.path.join(root, rel)
+                      if t == 'd':
+                          dirs.append((rel.count('/'), path, mtime))
+                      elif t == 'l':
+                          try:
+                              os.utime(path, ns=(mtime, mtime), follow_symlinks=False)
+                          except OSError as e:
+                              link_warnings += 1
+                              if link_warnings <= 20:
+                                  print(f"warning: could not restore symlink timestamp for {rel}: {e}")
+                      else:
+                          os.utime(path, ns=(mtime, mtime), follow_symlinks=False)
+                  for _, path, mtime in sorted(dirs, reverse=True):
+                      os.utime(path, ns=(mtime, mtime), follow_symlinks=False)
+                  print(f"original source timestamps restored exactly, per file (symlink timestamp warnings: {link_warnings})")
+              return 0
+          sys.exit(main())
+          PYEOF
+          cat > /tmp/manifest_digest.py <<'PYEOF'
+          import hashlib, sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          lines = []
+          for p in root.iter('project'):
+              lines.append((p.get('path') or p.get('name') or '') + ' ' + (p.get('name') or '') + ' ' + (p.get('revision') or ''))
+          lines.sort()
+          print(hashlib.sha256(('\n'.join(lines) + '\n').encode()).hexdigest())
+          print(f"projects: {len(lines)}", file=sys.stderr)
+          PYEOF
+          cat > /tmp/gh_asset.sh <<'SHEOF'
+          upload_asset() {
+            local file="$1" name size sha attempt existing existing_id existing_size existing_digest resp http_code body resp_size resp_digest
+            name=$(basename "$file")
+            size=$(stat -c%s "$file")
+            sha=$(sha256sum "$file" | cut -d' ' -f1)
+            for attempt in 1 2 3; do
+              existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq ".[] | select(.name == \"$name\") | [.id, .size, (.digest // \"\")] | @tsv" 2>/dev/null | head -n 1) || existing=""
+              if [ -n "$existing" ]; then
+                IFS=$(printf '\t') read -r existing_id existing_size existing_digest <<EOF2
+          $existing
+          EOF2
+                if [ "$existing_size" = "$size" ] && { [ -z "$existing_digest" ] || [ "$existing_digest" = "sha256:$sha" ]; }; then
+                  echo "asset $name already present remotely and verified (size and sha256)"
+                  return 0
+                fi
+                echo "asset $name exists remotely with different content; deleting that incomplete asset before retry"
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$existing_id" >/dev/null 2>&1 || true
+              fi
+              resp=$(curl -sS --connect-timeout 30 --max-time 1800 -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/octet-stream" --data-binary @"$file" -w '\n%{http_code}' "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name" 2>/dev/null) || resp=""
+              http_code=$(printf '%s' "$resp" | tail -n 1)
+              body=$(printf '%s' "$resp" | sed '$d')
+              resp_size=$(printf '%s' "$body" | jq -r '.size // empty' 2>/dev/null) || resp_size=""
+              resp_digest=$(printf '%s' "$body" | jq -r '.digest // empty' 2>/dev/null) || resp_digest=""
+              if { [ "$http_code" = "200" ] || [ "$http_code" = "201" ]; } && [ "$resp_size" = "$size" ] && { [ -z "$resp_digest" ] || [ "$resp_digest" = "sha256:$sha" ]; }; then
+                echo "uploaded and verified $name ($size bytes, sha256 $sha)"
+                return 0
+              fi
+              echo "upload attempt $attempt for $name was not verified (HTTP $http_code); retrying"
+              sleep $((attempt * 10))
+            done
+            echo "ERROR: could not upload and verify $name"
+            return 1
+          }
+          download_asset() {
+            local name="$1" dest="$2" expected_sha="${3:-}" attempt id actual_sha
+            for attempt in 1 2 3; do
+              id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq ".[] | select(.name == \"$name\") | .id" 2>/dev/null | head -n 1) || id=""
+              if [ -z "$id" ]; then
+                echo "ERROR: asset $name not found in release $RELEASE_ID"
+                return 1
+              fi
+              if timeout 1800 gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$dest.tmp"; then
+                mv "$dest.tmp" "$dest"
+                if [ -n "$expected_sha" ]; then
+                  actual_sha=$(sha256sum "$dest" | cut -d' ' -f1)
+                  if [ "$actual_sha" != "$expected_sha" ]; then
+                    echo "sha256 mismatch for $name on attempt $attempt; retrying"
+                    rm -f "$dest"
+                    sleep $((attempt * 10))
+                    continue
+                  fi
+                fi
+                echo "downloaded and verified $name"
+                return 0
+              fi
+              echo "download attempt $attempt for $name failed or timed out; retrying"
+              rm -f "$dest.tmp"
+              sleep $((attempt * 10))
+            done
+            echo "ERROR: could not download $name"
+            return 1
+          }
+          SHEOF
+          cat > /tmp/part_filter.sh <<'SHEOF'
+          #!/bin/bash
+          set -euo pipefail
+          source /tmp/gh_asset.sh
+          name=$(basename "$FILE")
+          mkdir -p /tmp/part-work
+          cat > "/tmp/part-work/$name"
+          size=$(stat -c%s "/tmp/part-work/$name")
+          sha=$(sha256sum "/tmp/part-work/$name" | cut -d' ' -f1)
+          echo "$sha  $name" >> "$SUMS_FILE"
+          printf '%s\t%s\t%s\n' "$name" "$size" "$sha" >> "$PARTS_TSV"
+          upload_asset "/tmp/part-work/$name"
+          rm -f "/tmp/part-work/$name"
+          echo "part $name done; local copy deleted before next part"
+          SHEOF
+          chmod +x /tmp/part_filter.sh
+          bash -n /tmp/gh_asset.sh
+          bash -n /tmp/part_filter.sh
+          python3 -m py_compile /tmp/source_state.py /tmp/manifest_digest.py
+          echo "tools ready"
+
+      - name: Init ArrowOS 11 and add vayu local manifest
+        run: |
+          mkdir -p /tmp/v
+          cd /tmp/v
+          git config --global user.name "VOLT Builder"
+          git config --global user.email "builder@volt.local"
+          repo init -u https://github.com/ArrowOS/android_manifest.git -b arrow-11.0 --depth=1
+          mkdir -p .repo/local_manifests
+          cat > .repo/local_manifests/vayu.xml <<'XML'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <manifest>
+            <!-- vayu trees: xiaomi-sdm860 (Arrow 11 era) -->
+            <remote name="arrow-devices" fetch="https://github.com/ArrowOS-Devices" />
+            <project path="device/xiaomi/vayu" name="android_device_xiaomi_vayu" remote="arrow-devices" revision="arrow-11.0" />
+            <project path="hardware/xiaomi" name="android_hardware_xiaomi" remote="arrow-devices" revision="arrow-11.0" />
+            <project path="kernel/xiaomi/vayu" name="android_kernel_xiaomi_vayu" remote="arrow-devices" revision="arrow-11.0" />
+            <project path="vendor/xiaomi/vayu" name="android_vendor_xiaomi_vayu" remote="arrow-devices" revision="arrow-11.0" />
+            <!-- GCam -->
+            <project path="packages/apps/GCamGOPrebuilt" name="android_packages_apps_GCamGOPrebuilt" remote="arrow-devices" revision="arrow-11.0" />
+          </manifest>
+          XML
+
+      - name: Sync sources
+        run: |
+          cd /tmp/v
+          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j"$(nproc --all)"
+          df -h
+
+      - name: Measure after Sync sources
+        run: |
+          echo '=== df -h after Sync sources ==='; df -h; free -h
+
+      - name: Pin or verify source revisions before deleting .repo
+        env:
+          PHASE: '1'
+        run: |
+          cd /tmp/v
+          if [ "$PHASE" = "1" ]; then
+            repo manifest -r -o /tmp/pinned-manifest.xml
+            digest=$(python3 /tmp/manifest_digest.py /tmp/pinned-manifest.xml)
+            echo "MANIFEST_DIGEST=$digest" >> "$GITHUB_ENV"
+            echo "pinned source revisions, manifest digest: $digest"
+          else
+            repo manifest -r -o /tmp/current-manifest.xml
+            current_digest=$(python3 /tmp/manifest_digest.py /tmp/current-manifest.xml)
+            expected_digest=$(grep '^manifest_digest=' /tmp/volt-meta.txt | cut -d= -f2)
+            pinned_digest=$(python3 /tmp/manifest_digest.py /tmp/pinned-manifest.xml)
+            echo "expected manifest digest: $expected_digest"
+            echo "pinned file digest:       $pinned_digest"
+            echo "current source digest:    $current_digest"
+            if [ "$current_digest" != "$expected_digest" ] || [ "$pinned_digest" != "$expected_digest" ]; then
+              echo "ERROR: source revisions differ from the saved build; stopping instead of resuming on different source"
+              exit 1
+            fi
+            echo "MANIFEST_DIGEST=$expected_digest" >> "$GITHUB_ENV"
+            echo "source revisions verified identical to saved build"
+          fi
+
+      - name: Free space before build
+        run: |
+          cd /tmp/v
+          rm -rf .repo
+          rm -rf packages/apps/DeskClock packages/apps/Calendar packages/apps/Email packages/apps/Gallery2 packages/apps/QuickSearchBox packages/apps/Browser2 packages/apps/Music packages/apps/CalendarProvider packages/providers/CalendarProvider external/chromium-webview
+          df -h .
+
+      - name: Measure after Free space before build
+        run: |
+          echo '=== df -h after Free space before build ==='; df -h; free -h
+
+      - name: Extract VOLT Arrow patches and binaries
+        run: |
+          cd /tmp/v
+          cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* > "$GITHUB_WORKSPACE/volt-arrow-patches.tar.xz" && tar -xJf "$GITHUB_WORKSPACE/volt-arrow-patches.tar.xz" && tar -xJf "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz"
+
+      - name: Extra disk cleanup before build
+        run: |
+          sudo rm -rf /opt/hostedtoolcache /usr/local/lib/android /opt/ghc /usr/share/dotnet /usr/local/.ghcup /usr/share/swift /opt/az /usr/local/share/powershell ~/.cache
+          sudo apt-get clean
+          df -h .
+
+      - name: Measure after Extra disk cleanup before build
+        run: |
+          echo '=== df -h after Extra disk cleanup before build ==='; df -h; free -h
+
+      - name: Clear VOLT test lists
+        run: |
+          cd /tmp/v
+          echo 'Dropping dangling instrumentation test refs (removed Calendar/printer/NFC/FM radio/ANT/GCam/Chinese payment/stock apps):'; grep -nE 'Calendar|Print|Nfc|NFC|FmRadio|Radio|AntHal|ANT|GCam|Camera|AliPay|WeChat|Payment|DeskClock|Gallery|Messaging|QuickSearch|Browser2|Music|Email' platform_testing/build/tasks/tests/instrumentation_test_list.mk || true; echo 'VOLT: disabling platform_testing entirely'; for f in platform_testing/build/tasks/tests/*_test_list.mk vendor/*/build/tasks/tests/*_test_list.mk; do [ -f "$f" ] || continue; echo "VOLT clearing $f"; echo '# VOLT cleared' > "$f"; done; echo 'instrumentation_tests :=' > platform_testing/build/tasks/tests/instrumentation_test_list.mk; echo 'platform_tests :=' > platform_testing/build/tasks/tests/platform_test_list.mk; echo '# VOLT platform_testing disabled' > platform_testing/build/tasks/platform_tests.mk; grep -R -l -E 'Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment' --include='*_test_list.mk' --include='*tests*.mk' build/make/core/tasks vendor/arrow device 2>/dev/null | while read f; do echo "VOLT sweeping $f"; sed -i -E '/Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment/d' "$f"; done; grep -R -n -E 'CalendarTests|ContactsTests' platform_testing/build build/make/core/tasks 2>/dev/null || echo 'VOLT: no dangling Calendar/Contacts test refs left'; cat platform_testing/build/tasks/tests/instrumentation_test_list.mk platform_testing/build/tasks/tests/platform_test_list.mk platform_testing/build/tasks/platform_tests.mk
+
+      - name: Record or verify source content and exact timestamps
+        env:
+          PHASE: '1'
+        run: |
+          if [ "$PHASE" = "1" ]; then
+            time python3 /tmp/source_state.py record /tmp/v /tmp/source-state.tsv.gz
+            ls -lh /tmp/source-state.tsv.gz
+          else
+            expected_patch=$(grep '^patch_sha256=' /tmp/volt-meta.txt | cut -d= -f2)
+            actual_patch=$(cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* | sha256sum | cut -d' ' -f1)
+            if [ "$expected_patch" != "$actual_patch" ]; then echo "ERROR: patch files differ from saved build"; exit 1; fi
+            expected_bin=$(grep '^binaries_sha256=' /tmp/volt-meta.txt | cut -d= -f2)
+            actual_bin=$(sha256sum "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz" | cut -d' ' -f1)
+            if [ "$expected_bin" != "$actual_bin" ]; then echo "ERROR: binaries file differs from saved build"; exit 1; fi
+            time python3 /tmp/source_state.py verify-restore-times /tmp/v /tmp/source-state.tsv.gz
+          fi
+          df -h /tmp/v
+
+      - name: Create build identity and metadata (phase 1)
+        run: |
+          epoch=$(date +%s)
+          build_number="eng.volt.$(date -u -d "@$epoch" +%Y%m%d.%H%M%S)"
+          kbuild_ts=$(date -u -d "@$epoch" '+%a %b %d %H:%M:%S UTC %Y')
+          {
+            echo "save_format=2"
+            echo "workflow_sha=$GITHUB_SHA"
+            echo "workflow_file_sha256=$(sha256sum "$GITHUB_WORKSPACE/.github/workflows/build-volt-arrow.yml" | cut -d' ' -f1)"
+            echo "manifest_digest=$MANIFEST_DIGEST"
+            echo "patch_sha256=$(cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* | sha256sum | cut -d' ' -f1)"
+            echo "binaries_sha256=$(sha256sum "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz" | cut -d' ' -f1)"
+            echo "BUILD_NUMBER=$build_number"
+            echo "BUILD_DATETIME=$epoch"
+            echo "SOURCE_DATE_EPOCH=$epoch"
+            echo "KBUILD_BUILD_TIMESTAMP=$kbuild_ts"
+            echo "KBUILD_BUILD_USER=volt"
+            echo "KBUILD_BUILD_HOST=github"
+            echo "BUILD_USERNAME=volt"
+            echo "BUILD_HOSTNAME=github"
+          } > /tmp/volt-meta.txt
+          cat /tmp/volt-meta.txt
+          grep -E '^(BUILD_NUMBER|BUILD_DATETIME|SOURCE_DATE_EPOCH|KBUILD_BUILD_TIMESTAMP|KBUILD_BUILD_USER|KBUILD_BUILD_HOST|BUILD_USERNAME|BUILD_HOSTNAME)=' /tmp/volt-meta.txt >> "$GITHUB_ENV"
+
+      - name: Final disk measurement (build-start point, no build)
+        run: |
+          echo '=== df -h (all filesystems) ==='
+          df -h
+          echo '=== df -h /mnt (separate disk check) ==='
+          df -h /mnt || true
+          mount | grep -E ' on /(mnt|tmp| ) ' || true
+          ls -la /mnt || true
+          echo '=== free -h ==='
+          free -h
+          echo '=== du -xhd1 /tmp/v sorted ==='
+          du -xhd1 /tmp/v 2>/dev/null | sort -h
+          echo '=== du -xhd2 /tmp/v sorted (largest 60) ==='
+          du -xhd2 /tmp/v 2>/dev/null | sort -h | tail -n 60
+          echo '=== du -sh /usr /opt /mnt /tmp ==='
+          du -sh /usr /opt /mnt /tmp 2>/dev/null || true
+          echo '=== du -xhd1 /usr sorted ==='
+          du -xhd1 /usr 2>/dev/null | sort -h | tail -n 20
+          echo '=== du -xhd1 /opt sorted ==='
+          du -xhd1 /opt 2>/dev/null | sort -h | tail -n 20
+          echo '=== SUMMARY: free space at build-start point ==='
+          df -h / /tmp/v /mnt
+          df -B1 --output=avail /tmp/v | tail -n 1 | awk '{printf "free bytes on /tmp/v filesystem: %d (%.1f GiB)\n", $1, $1/1073741824}'
+          du -sb /tmp/v | awk '{printf "source tree /tmp/v bytes: %d (%.1f GiB)\n", $1, $1/1073741824}'
+          echo 'NOTE: no build was run, nothing uploaded, no release created.'
