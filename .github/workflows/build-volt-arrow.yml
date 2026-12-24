@@ -69,7 +69,29 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev gcc-multilib g++-multilib libc6-dev-i386 lib32ncurses5-dev x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils xsltproc unzip fontconfig ccache libncurses5 python3 python-is-python3 rsync schedtool zstd
+          sudo apt-get install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev gcc-multilib g++-multilib libc6-dev-i386 lib32ncurses5-dev x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils xsltproc unzip fontconfig ccache libncurses5 python3 python-is-python3 rsync schedtool zstd btrfs-progs btrfs-compsize
+
+      - name: Create btrfs compressed disk at /tmp/v
+        run: |
+          set -euo pipefail
+          date -u
+          echo '=== creating btrfs compressed disk (170G sparse image, compress=zstd:1) ==='
+          sudo truncate -s 170G /btrfs-v.img
+          loop=$(sudo losetup --find --show /btrfs-v.img)
+          echo "loop device: $loop"
+          sudo mkfs.btrfs -f -L voltv -m single -d single "$loop"
+          sudo mkdir -p /tmp/v
+          sudo mount -o noatime,nodiscard,compress=zstd:1,space_cache=v2 "$loop" /tmp/v
+          sudo chown runner:runner /tmp/v
+          fstype=$(findmnt -no FSTYPE -T /tmp/v)
+          echo "/tmp/v filesystem after mount: $fstype"
+          if [ "$fstype" != "btrfs" ]; then
+            echo "ERROR: /tmp/v is $fstype, expected btrfs. Stopping, no silent fallback."
+            exit 1
+          fi
+          df -hT / /tmp/v
+          sudo btrfs filesystem df /tmp/v
+          date -u
 
       - name: Install repo tool
         run: |
@@ -573,6 +595,7 @@ jobs:
           tail_pid=$!
           stopped=0
           forced=0
+          watchdog_tick=0
           while kill -0 "$build_pid" 2>/dev/null; do
             if [ "$(date +%s)" -ge "$deadline" ]; then
               stopped=1
@@ -580,6 +603,22 @@ jobs:
               kill -INT -"$pgid" 2>/dev/null
               break
             fi
+            root_avail=$(df -B1 --output=avail / 2>/dev/null | tail -n 1 | tr -d ' ')
+            case "$root_avail" in
+              ''|*[!0-9]*) ;;
+              *)
+                watchdog_tick=$((watchdog_tick + 1))
+                if [ $((watchdog_tick % 40)) -eq 1 ]; then
+                  echo "watchdog: root free $((root_avail / 1073741824)) GiB (stop threshold 6 GiB)"
+                fi
+                if [ "$root_avail" -lt 6442450944 ]; then
+                  stopped=1
+                  echo "root disk free below 6 GiB ($root_avail bytes): sending SIGINT to whole build process group $pgid for controlled checkpoint save"
+                  kill -INT -"$pgid" 2>/dev/null
+                  break
+                fi
+                ;;
+            esac
             sleep 15
           done
           if [ "$stopped" = "1" ]; then
@@ -691,6 +730,22 @@ jobs:
           sync
           df -h /tmp/v
           if sudo swapoff /swapfile2; then sudo rm -f /swapfile2; echo "swap turned off and /swapfile2 deleted to free disk space before saving"; else echo "warning: swapoff failed; keeping /swapfile2"; fi; free -h; du -sh /tmp/v/out
+          echo "=== deleting source tree before save, keeping only /tmp/v/out untouched ==="
+          for required in /tmp/volt-meta.txt /tmp/source-state.tsv.gz /tmp/pinned-manifest.xml /tmp/build.log; do
+            case "$required" in
+              /tmp/v|/tmp/v/*) echo "ERROR: required save file $required is inside /tmp/v; refusing to delete source"; exit 1 ;;
+            esac
+            if [ ! -f "$required" ]; then echo "ERROR: required save file $required is missing; refusing to delete source"; exit 1; fi
+            echo "verified outside /tmp/v: $required"
+          done
+          if [ ! -d /tmp/v/out ]; then echo "ERROR: /tmp/v/out does not exist; refusing to delete source"; exit 1; fi
+          df -h / /tmp/v
+          ls -A /tmp/v
+          time find /tmp/v -mindepth 1 -maxdepth 1 ! -name out -exec rm -rf {} +
+          sync
+          echo "source deleted; remaining in /tmp/v:"
+          ls -A /tmp/v
+          df -h / /tmp/v
           TAG="volt-out-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "save tag: $TAG"
           RELEASE_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f name="VOLT out save $TAG" -F draft=true -f body="Complete out/ save from phase $PHASE, run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT. Resume only if a COMPLETE asset with trusted=true exists." --jq '.id')
