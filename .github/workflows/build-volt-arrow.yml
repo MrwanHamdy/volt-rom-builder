@@ -84,14 +84,6 @@ jobs:
           cd /tmp/v
           cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* > "$GITHUB_WORKSPACE/volt-arrow-patches.tar.xz" && tar -xJf "$GITHUB_WORKSPACE/volt-arrow-patches.tar.xz" && tar -xJf "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz"
 
-      - name: Remove original ROM keyboard (LatinIME), keep Gboard
-        run: |
-          cd /tmp/v
-          echo "Removing original keyboard LatinIME; Gboard stays"
-          rm -rf packages/apps/LatinIME
-          grep -R -l 'LatinIME' --include='*.mk' --include='*.bp' device vendor/arrow vendor/volt build/make/target/product platform_testing/build 2>/dev/null | while read f; do echo "VOLT removing LatinIME ref from $f"; sed -i '/LatinIME/d' "$f"; done || true
-          grep -R -n 'LatinIME' --include='*.mk' --include='*.bp' device vendor/arrow vendor/volt build/make/target/product platform_testing/build 2>/dev/null || echo "VOLT: no LatinIME refs left in product/test files"
-
       - name: Extra disk cleanup before build
         run: |
           sudo rm -rf /opt/hostedtoolcache /usr/local/lib/android /opt/ghc /usr/share/dotnet /usr/local/.ghcup /usr/share/swift /opt/az /usr/local/share/powershell ~/.cache
