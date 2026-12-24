@@ -4,18 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       phase:
-        description: '1 = build then save out, 2 = restore out and finish'
+        description: '1 = start new build, 2 or 3 = resume from last complete save'
         type: choice
-        options: ['1', '2']
+        options: ['1', '2', '3']
         default: '1'
-      phase1_run_id:
-        description: 'Run ID holding the saved out (phase 2 only)'
+      resume_tag:
+        description: 'Draft release tag of last complete save, e.g. volt-out-123456-1 (phases 2 and 3)'
         type: string
         default: ''
-      phase1_minutes:
-        description: 'Phase 1 build budget in minutes (do not exceed 260)'
-        type: string
-        default: '240'
 
 jobs:
   build:
@@ -23,15 +19,27 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: write
-      actions: read
     steps:
-      - name: Validate inputs
+      - name: Validate inputs and check /tmp/v filesystem
         env:
           PHASE: ${{ inputs.phase }}
-          PHASE1_RUN_ID: ${{ inputs.phase1_run_id }}
+          RESUME_TAG: ${{ inputs.resume_tag }}
         run: |
-          if [ "$PHASE" = "2" ] && [ -z "$PHASE1_RUN_ID" ]; then
-            echo "phase1_run_id is required for phase 2"
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          if [ "$PHASE" != "1" ] && [ -z "$RESUME_TAG" ]; then
+            echo "resume_tag is required for phases 2 and 3"
+            exit 1
+          fi
+          if [ "$PHASE" != "1" ] && ! printf '%s' "$RESUME_TAG" | grep -Eq '^volt-out-[0-9]+-[0-9]+$'; then
+            echo "resume_tag must look like volt-out-<run_id>-<attempt>"
+            exit 1
+          fi
+          mkdir -p /tmp/v
+          fstype=$(findmnt -no FSTYPE -T /tmp/v)
+          echo "/tmp/v filesystem: $fstype"
+          df -hT /tmp/v
+          if [ "$fstype" = "tmpfs" ] || [ "$fstype" = "ramfs" ]; then
+            echo "ERROR: /tmp/v is on $fstype, not a real disk. Stopping instead of silently changing the build path."
             exit 1
           fi
           echo "Phase: $PHASE"
@@ -70,6 +78,226 @@ jobs:
           chmod a+x ~/bin/repo
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
+      - name: Prepare save and restore tools
+        run: |
+          cat > /tmp/source_state.py <<'PYEOF'
+          import gzip, hashlib, os, stat, sys
+          def walk(root):
+              entries = {}
+              stack = ['.']
+              while stack:
+                  rel = stack.pop()
+                  path = root if rel == '.' else os.path.join(root, rel)
+                  st = os.lstat(path)
+                  mode = oct(stat.S_IMODE(st.st_mode))
+                  if stat.S_ISLNK(st.st_mode):
+                      entries[rel] = ('l', st.st_mtime_ns, st.st_size, mode, os.readlink(path))
+                  elif stat.S_ISDIR(st.st_mode):
+                      entries[rel] = ('d', st.st_mtime_ns, 0, mode, '')
+                      with os.scandir(path) as it:
+                          for e in it:
+                              child = e.name if rel == '.' else rel + '/' + e.name
+                              if rel == '.' and e.name == 'out':
+                                  continue
+                              stack.append(child)
+                  elif stat.S_ISREG(st.st_mode):
+                      h = hashlib.sha256()
+                      with open(path, 'rb') as f:
+                          while True:
+                              chunk = f.read(1024 * 1024)
+                              if not chunk:
+                                  break
+                              h.update(chunk)
+                      entries[rel] = ('f', st.st_mtime_ns, st.st_size, mode, h.hexdigest())
+                  else:
+                      entries[rel] = ('o', st.st_mtime_ns, st.st_size, mode, '')
+              return entries
+          def main():
+              mode, root, statefile = sys.argv[1], sys.argv[2], sys.argv[3]
+              if mode == 'record':
+                  entries = walk(root)
+                  with gzip.open(statefile, 'wt', encoding='utf-8', errors='surrogateescape') as out:
+                      for rel in sorted(entries):
+                          if '\t' in rel or '\n' in rel:
+                              raise SystemExit('path contains tab or newline: ' + rel)
+                          t, mtime, size, fmode, digest = entries[rel]
+                          out.write(f"{t}\t{mtime}\t{size}\t{fmode}\t{digest}\t{rel}\n")
+                  print(f"recorded {len(entries)} source entries")
+              elif mode == 'verify-restore-times':
+                  saved = {}
+                  with gzip.open(statefile, 'rt', encoding='utf-8', errors='surrogateescape') as f:
+                      for line in f:
+                          t, mtime, size, fmode, digest, rel = line.rstrip('\n').split('\t', 5)
+                          saved[rel] = (t, int(mtime), int(size), fmode, digest)
+                  current = walk(root)
+                  diffs = []
+                  for rel in sorted(set(saved) | set(current)):
+                      if rel not in saved:
+                          diffs.append('extra: ' + rel)
+                      elif rel not in current:
+                          diffs.append('missing: ' + rel)
+                      else:
+                          s, c = saved[rel], current[rel]
+                          if (s[0], s[2], s[3], s[4]) != (c[0], c[2], c[3], c[4]):
+                              diffs.append('content differs: ' + rel)
+                  if diffs:
+                      print(f"source content verification FAILED: {len(diffs)} differences")
+                      for d in diffs[:50]:
+                          print(d)
+                      return 1
+                  print(f"source content verified: {len(saved)} entries identical")
+                  dirs = []
+                  for rel, (t, mtime, size, fmode, digest) in saved.items():
+                      path = root if rel == '.' else os.path.join(root, rel)
+                      if t == 'd':
+                          dirs.append((rel.count('/'), path, mtime))
+                      else:
+                          os.utime(path, ns=(mtime, mtime), follow_symlinks=False)
+                  for _, path, mtime in sorted(dirs, reverse=True):
+                      os.utime(path, ns=(mtime, mtime), follow_symlinks=False)
+                  print("original source timestamps restored exactly, per file")
+              return 0
+          sys.exit(main())
+          PYEOF
+          cat > /tmp/manifest_digest.py <<'PYEOF'
+          import hashlib, sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          lines = []
+          for p in root.iter('project'):
+              lines.append((p.get('path') or p.get('name') or '') + ' ' + (p.get('name') or '') + ' ' + (p.get('revision') or ''))
+          lines.sort()
+          print(hashlib.sha256(('\n'.join(lines) + '\n').encode()).hexdigest())
+          print(f"projects: {len(lines)}", file=sys.stderr)
+          PYEOF
+          cat > /tmp/gh_asset.sh <<'SHEOF'
+          upload_asset() {
+            local file="$1" name size sha attempt existing existing_id existing_size existing_digest resp resp_size resp_digest
+            name=$(basename "$file")
+            size=$(stat -c%s "$file")
+            sha=$(sha256sum "$file" | cut -d' ' -f1)
+            for attempt in 1 2 3; do
+              existing=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq ".[] | select(.name == \"$name\") | [.id, .size, (.digest // \"\")] | @tsv" | head -n 1)
+              if [ -n "$existing" ]; then
+                IFS=$(printf '\t') read -r existing_id existing_size existing_digest <<EOF2
+          $existing
+          EOF2
+                if [ "$existing_size" = "$size" ] && { [ -z "$existing_digest" ] || [ "$existing_digest" = "sha256:$sha" ]; }; then
+                  echo "asset $name already present remotely and verified (size and sha256)"
+                  return 0
+                fi
+                echo "asset $name exists remotely with different content; deleting that incomplete asset before retry"
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$existing_id" >/dev/null || true
+              fi
+              resp=$(curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/octet-stream" --data-binary @"$file" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name") || resp=""
+              resp_size=$(printf '%s' "$resp" | jq -r '.size // empty')
+              resp_digest=$(printf '%s' "$resp" | jq -r '.digest // empty')
+              if [ "$resp_size" = "$size" ] && { [ -z "$resp_digest" ] || [ "$resp_digest" = "sha256:$sha" ]; }; then
+                echo "uploaded and verified $name ($size bytes, sha256 $sha)"
+                return 0
+              fi
+              echo "upload attempt $attempt for $name was not verified; retrying"
+              sleep $((attempt * 10))
+            done
+            echo "ERROR: could not upload and verify $name"
+            return 1
+          }
+          download_asset() {
+            local name="$1" dest="$2" expected_sha="${3:-}" attempt id actual_sha
+            for attempt in 1 2 3; do
+              id=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq ".[] | select(.name == \"$name\") | .id" | head -n 1)
+              if [ -z "$id" ]; then
+                echo "ERROR: asset $name not found in release $RELEASE_ID"
+                return 1
+              fi
+              if gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$dest.tmp"; then
+                mv "$dest.tmp" "$dest"
+                if [ -n "$expected_sha" ]; then
+                  actual_sha=$(sha256sum "$dest" | cut -d' ' -f1)
+                  if [ "$actual_sha" != "$expected_sha" ]; then
+                    echo "sha256 mismatch for $name on attempt $attempt; retrying"
+                    rm -f "$dest"
+                    sleep $((attempt * 10))
+                    continue
+                  fi
+                fi
+                echo "downloaded and verified $name"
+                return 0
+              fi
+              echo "download attempt $attempt for $name failed; retrying"
+              sleep $((attempt * 10))
+            done
+            echo "ERROR: could not download $name"
+            return 1
+          }
+          SHEOF
+          cat > /tmp/part_filter.sh <<'SHEOF'
+          #!/bin/bash
+          set -euo pipefail
+          source /tmp/gh_asset.sh
+          name=$(basename "$FILE")
+          mkdir -p /tmp/part-work
+          cat > "/tmp/part-work/$name"
+          size=$(stat -c%s "/tmp/part-work/$name")
+          sha=$(sha256sum "/tmp/part-work/$name" | cut -d' ' -f1)
+          echo "$sha  $name" >> "$SUMS_FILE"
+          printf '%s\t%s\t%s\n' "$name" "$size" "$sha" >> "$PARTS_TSV"
+          upload_asset "/tmp/part-work/$name"
+          rm -f "/tmp/part-work/$name"
+          echo "part $name done; local copy deleted before next part"
+          SHEOF
+          chmod +x /tmp/part_filter.sh
+          bash -n /tmp/gh_asset.sh
+          bash -n /tmp/part_filter.sh
+          python3 -m py_compile /tmp/source_state.py /tmp/manifest_digest.py
+          echo "tools ready"
+
+      - name: Download save metadata and verify completeness (resume)
+        if: inputs.phase != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESUME_TAG: ${{ inputs.resume_tag }}
+        run: |
+          source /tmp/gh_asset.sh
+          RELEASE_ID=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$RESUME_TAG\") | .id" | head -n 1)
+          if [ -z "$RELEASE_ID" ]; then
+            echo "ERROR: draft release $RESUME_TAG not found"
+            exit 1
+          fi
+          export RELEASE_ID
+          echo "RELEASE_ID=$RELEASE_ID" >> "$GITHUB_ENV"
+          asset_names=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq '.[].name')
+          echo "assets in $RESUME_TAG:"
+          echo "$asset_names"
+          if ! printf '%s\n' "$asset_names" | grep -qx 'COMPLETE'; then
+            echo "ERROR: save $RESUME_TAG has no COMPLETE marker; refusing to resume from it"
+            exit 1
+          fi
+          download_asset COMPLETE /tmp/COMPLETE
+          cat /tmp/COMPLETE
+          if ! grep -qx 'trusted=true' /tmp/COMPLETE; then
+            echo "ERROR: save $RESUME_TAG is not marked trusted; refusing automatic resume"
+            exit 1
+          fi
+          download_asset SHA256SUMS /tmp/SHA256SUMS
+          expected_sums_sha=$(grep '^sums_sha256=' /tmp/COMPLETE | cut -d= -f2)
+          actual_sums_sha=$(sha256sum /tmp/SHA256SUMS | cut -d' ' -f1)
+          if [ "$expected_sums_sha" != "$actual_sums_sha" ]; then
+            echo "ERROR: SHA256SUMS does not match COMPLETE marker"
+            exit 1
+          fi
+          for f in volt-meta.txt pinned-manifest.xml source-state.tsv.gz; do
+            sha=$(awk -v n="$f" '$2 == n {print $1}' /tmp/SHA256SUMS)
+            if [ -z "$sha" ]; then echo "ERROR: $f missing from SHA256SUMS"; exit 1; fi
+            download_asset "$f" "/tmp/$f" "$sha"
+          done
+          cat /tmp/volt-meta.txt
+          for key in BUILD_NUMBER BUILD_DATETIME SOURCE_DATE_EPOCH KBUILD_BUILD_TIMESTAMP KBUILD_BUILD_USER KBUILD_BUILD_HOST BUILD_USERNAME BUILD_HOSTNAME; do
+            value=$(grep "^${key}=" /tmp/volt-meta.txt | cut -d= -f2-)
+            if [ -n "$value" ]; then echo "${key}=${value}" >> "$GITHUB_ENV"; fi
+          done
+          echo "save metadata verified; build identity restored from meta"
+
       - name: Init ArrowOS 11 and add vayu local manifest
         run: |
           mkdir -p /tmp/v
@@ -98,6 +326,32 @@ jobs:
           repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j"$(nproc --all)"
           df -h
 
+      - name: Pin or verify source revisions before deleting .repo
+        env:
+          PHASE: ${{ inputs.phase }}
+        run: |
+          cd /tmp/v
+          if [ "$PHASE" = "1" ]; then
+            repo manifest -r -o /tmp/pinned-manifest.xml
+            digest=$(python3 /tmp/manifest_digest.py /tmp/pinned-manifest.xml)
+            echo "MANIFEST_DIGEST=$digest" >> "$GITHUB_ENV"
+            echo "pinned source revisions, manifest digest: $digest"
+          else
+            repo manifest -r -o /tmp/current-manifest.xml
+            current_digest=$(python3 /tmp/manifest_digest.py /tmp/current-manifest.xml)
+            expected_digest=$(grep '^manifest_digest=' /tmp/volt-meta.txt | cut -d= -f2)
+            pinned_digest=$(python3 /tmp/manifest_digest.py /tmp/pinned-manifest.xml)
+            echo "expected manifest digest: $expected_digest"
+            echo "pinned file digest:       $pinned_digest"
+            echo "current source digest:    $current_digest"
+            if [ "$current_digest" != "$expected_digest" ] || [ "$pinned_digest" != "$expected_digest" ]; then
+              echo "ERROR: source revisions differ from the saved build; stopping instead of resuming on different source"
+              exit 1
+            fi
+            echo "MANIFEST_DIGEST=$expected_digest" >> "$GITHUB_ENV"
+            echo "source revisions verified identical to saved build"
+          fi
+
       - name: Free space before build
         run: |
           cd /tmp/v
@@ -121,53 +375,114 @@ jobs:
           cd /tmp/v
           echo 'Dropping dangling instrumentation test refs (removed Calendar/printer/NFC/FM radio/ANT/GCam/Chinese payment/stock apps):'; grep -nE 'Calendar|Print|Nfc|NFC|FmRadio|Radio|AntHal|ANT|GCam|Camera|AliPay|WeChat|Payment|DeskClock|Gallery|Messaging|QuickSearch|Browser2|Music|Email' platform_testing/build/tasks/tests/instrumentation_test_list.mk || true; echo 'VOLT: disabling platform_testing entirely'; for f in platform_testing/build/tasks/tests/*_test_list.mk vendor/*/build/tasks/tests/*_test_list.mk; do [ -f "$f" ] || continue; echo "VOLT clearing $f"; echo '# VOLT cleared' > "$f"; done; echo 'instrumentation_tests :=' > platform_testing/build/tasks/tests/instrumentation_test_list.mk; echo 'platform_tests :=' > platform_testing/build/tasks/tests/platform_test_list.mk; echo '# VOLT platform_testing disabled' > platform_testing/build/tasks/platform_tests.mk; grep -R -l -E 'Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment' --include='*_test_list.mk' --include='*tests*.mk' build/make/core/tasks vendor/arrow device 2>/dev/null | while read f; do echo "VOLT sweeping $f"; sed -i -E '/Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment/d' "$f"; done; grep -R -n -E 'CalendarTests|ContactsTests' platform_testing/build build/make/core/tasks 2>/dev/null || echo 'VOLT: no dangling Calendar/Contacts test refs left'; cat platform_testing/build/tasks/tests/instrumentation_test_list.mk platform_testing/build/tasks/tests/platform_test_list.mk platform_testing/build/tasks/platform_tests.mk
 
-      - name: Record build metadata (phase 1)
+      - name: Record or verify source content and exact timestamps
+        env:
+          PHASE: ${{ inputs.phase }}
+        run: |
+          if [ "$PHASE" = "1" ]; then
+            time python3 /tmp/source_state.py record /tmp/v /tmp/source-state.tsv.gz
+            ls -lh /tmp/source-state.tsv.gz
+          else
+            expected_patch=$(grep '^patch_sha256=' /tmp/volt-meta.txt | cut -d= -f2)
+            actual_patch=$(cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* | sha256sum | cut -d' ' -f1)
+            if [ "$expected_patch" != "$actual_patch" ]; then echo "ERROR: patch files differ from saved build"; exit 1; fi
+            expected_bin=$(grep '^binaries_sha256=' /tmp/volt-meta.txt | cut -d= -f2)
+            actual_bin=$(sha256sum "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz" | cut -d' ' -f1)
+            if [ "$expected_bin" != "$actual_bin" ]; then echo "ERROR: binaries file differs from saved build"; exit 1; fi
+            time python3 /tmp/source_state.py verify-restore-times /tmp/v /tmp/source-state.tsv.gz
+          fi
+          df -h /tmp/v
+
+      - name: Create build identity and metadata (phase 1)
         if: inputs.phase == '1'
         run: |
+          epoch=$(date +%s)
+          build_number="eng.volt.$(date -u -d "@$epoch" +%Y%m%d.%H%M%S)"
+          kbuild_ts=$(date -u -d "@$epoch" '+%a %b %d %H:%M:%S UTC %Y')
           {
-            echo "sha=$GITHUB_SHA"
-            echo "build_start_epoch=$(date +%s)"
+            echo "save_format=2"
+            echo "workflow_sha=$GITHUB_SHA"
+            echo "manifest_digest=$MANIFEST_DIGEST"
             echo "patch_sha256=$(cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* | sha256sum | cut -d' ' -f1)"
             echo "binaries_sha256=$(sha256sum "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz" | cut -d' ' -f1)"
+            echo "BUILD_NUMBER=$build_number"
+            echo "BUILD_DATETIME=$epoch"
+            echo "SOURCE_DATE_EPOCH=$epoch"
+            echo "KBUILD_BUILD_TIMESTAMP=$kbuild_ts"
+            echo "KBUILD_BUILD_USER=volt"
+            echo "KBUILD_BUILD_HOST=github"
+            echo "BUILD_USERNAME=volt"
+            echo "BUILD_HOSTNAME=github"
           } > /tmp/volt-meta.txt
           cat /tmp/volt-meta.txt
+          grep -E '^(BUILD_NUMBER|BUILD_DATETIME|SOURCE_DATE_EPOCH|KBUILD_BUILD_TIMESTAMP|KBUILD_BUILD_USER|KBUILD_BUILD_HOST|BUILD_USERNAME|BUILD_HOSTNAME)=' /tmp/volt-meta.txt >> "$GITHUB_ENV"
 
-      - name: Download saved out (phase 2)
-        if: inputs.phase == '2'
-        uses: actions/download-artifact@v4
-        with:
-          name: volt-out-${{ inputs.phase1_run_id }}
-          run-id: ${{ inputs.phase1_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: /tmp/out-parts
-
-      - name: Restore out (phase 2)
-        if: inputs.phase == '2'
+      - name: Restore complete out as one stream (resume)
+        if: inputs.phase != '1'
+        timeout-minutes: 100
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cd /tmp/out-parts
-          sha256sum -c SHA256SUMS
-          expected_patch=$(grep '^patch_sha256=' volt-meta.txt | cut -d= -f2)
-          actual_patch=$(cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* | sha256sum | cut -d' ' -f1)
-          if [ "$expected_patch" != "$actual_patch" ]; then echo "Patch files differ from phase 1"; exit 1; fi
-          expected_bin=$(grep '^binaries_sha256=' volt-meta.txt | cut -d= -f2)
-          actual_bin=$(sha256sum "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz" | cut -d' ' -f1)
-          if [ "$expected_bin" != "$actual_bin" ]; then echo "Binaries file differs from phase 1"; exit 1; fi
-          build_start=$(grep '^build_start_epoch=' volt-meta.txt | cut -d= -f2)
-          touch_epoch=$((build_start - 3600))
-          find /tmp/v -exec touch -h -d "@$touch_epoch" {} +
-          cat out.tar.zst.part-* | zstd -dc | tar --sparse -xf - -C /tmp/v
-          cp volt-meta.txt /tmp/volt-meta.txt
-          cd /tmp
-          rm -rf /tmp/out-parts
-          du -sh /tmp/v/out
-          df -h
+          source /tmp/gh_asset.sh
+          if [ -e /tmp/v/out ] && [ -n "$(ls -A /tmp/v/out 2>/dev/null)" ]; then
+            echo "ERROR: /tmp/v/out is not empty before restore; refusing to extract over existing files"
+            exit 1
+          fi
+          rm -rf /tmp/v/out
+          mkdir -p /tmp/restore-work
+          mkfifo /tmp/restore-work/stream.fifo
+          set +e
+          ( zstd -dc < /tmp/restore-work/stream.fifo | tar --sparse --acls --xattrs --numeric-owner -xpf - -C /tmp/v ) &
+          extractor_pid=$!
+          set -e
+          exec 3> /tmp/restore-work/stream.fifo
+          grep 'out\.tar\.zst\.part-' /tmp/SHA256SUMS | sort -k2 > /tmp/restore-work/parts.txt
+          echo "parts to restore:"
+          cat /tmp/restore-work/parts.txt
+          while read -r sha name; do
+            download_asset "$name" "/tmp/restore-work/$name" "$sha"
+            cat "/tmp/restore-work/$name" >&3
+            rm -f "/tmp/restore-work/$name"
+            echo "part $name fed to extractor and deleted locally"
+          done < /tmp/restore-work/parts.txt
+          exec 3>&-
+          set +e
+          wait $extractor_pid
+          extractor_rc=$?
+          set -e
+          if [ "$extractor_rc" != "0" ]; then
+            echo "ERROR: restore stream failed with exit code $extractor_rc"
+            exit 1
+          fi
+          expected_files=$(grep '^out_file_count=' /tmp/volt-meta.txt | cut -d= -f2)
+          expected_links=$(grep '^out_symlink_count=' /tmp/volt-meta.txt | cut -d= -f2)
+          expected_bytes=$(grep '^out_total_bytes=' /tmp/volt-meta.txt | cut -d= -f2)
+          actual_files=$(find /tmp/v/out -type f | wc -l)
+          actual_links=$(find /tmp/v/out -type l | wc -l)
+          actual_bytes=$(du -sb /tmp/v/out | cut -f1)
+          echo "out files: expected $expected_files, actual $actual_files"
+          echo "out symlinks: expected $expected_links, actual $actual_links"
+          echo "out bytes: expected $expected_bytes, actual $actual_bytes"
+          if [ "$actual_files" != "$expected_files" ] || [ "$actual_links" != "$expected_links" ]; then
+            echo "ERROR: restored out file/symlink counts do not match saved metadata"
+            exit 1
+          fi
+          expected_build_date=$(grep '^out_build_date_txt=' /tmp/volt-meta.txt | cut -d= -f2-)
+          if [ -n "$expected_build_date" ]; then
+            actual_build_date=$(cat /tmp/v/out/build_date.txt)
+            if [ "$actual_build_date" != "$expected_build_date" ]; then
+              echo "ERROR: out/build_date.txt differs from saved metadata"
+              exit 1
+            fi
+            echo "out/build_date.txt verified: $actual_build_date"
+          fi
+          df -h /tmp/v
           free -h
 
       - name: Build VOLT Arrow (full clean build from scratch, 6h limit)
         id: build
         env:
           PHASE: ${{ inputs.phase }}
-          PHASE1_MINUTES: ${{ inputs.phase1_minutes }}
         run: |
           cd /tmp/v
           set +e
@@ -175,40 +490,181 @@ jobs:
           lunch arrow_vayu-userdebug
           export USE_CCACHE=0
           export MALLOC_ARENA_MAX=2
-          if [ "$PHASE" = "1" ]; then JOBS=3; BUDGET="$PHASE1_MINUTES"; else JOBS=2; BUDGET=270; fi
-          echo "Phase $PHASE: m bacon -j$JOBS, budget ${BUDGET}m"
+          export BUILD_NUMBER BUILD_DATETIME SOURCE_DATE_EPOCH KBUILD_BUILD_TIMESTAMP KBUILD_BUILD_USER KBUILD_BUILD_HOST BUILD_USERNAME BUILD_HOSTNAME
+          deadline=$((JOB_START_EPOCH + 240 * 60))
+          now=$(date +%s)
+          remaining=$((deadline - now))
+          echo "Phase $PHASE: m bacon -j3, build stop at elapsed 240m, remaining ${remaining}s"
+          echo "BUILD_NUMBER=$BUILD_NUMBER BUILD_DATETIME=$BUILD_DATETIME"
+          if [ "$remaining" -lt 1800 ]; then
+            echo "ERROR: less than 30 minutes of build budget left before the 240m stop; not starting a build that cannot be saved in time"
+            echo "rc=1" >> "$GITHUB_OUTPUT"
+            echo "finished=false" >> "$GITHUB_OUTPUT"
+            echo "forced_stop=0" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
           df -h .
           free -h
-          timeout --signal=INT --kill-after=10m "${BUDGET}m" build/soong/soong_ui.bash --make-mode bacon -j"$JOBS" 2>&1 | tee /tmp/build.log
-          rc=${PIPESTATUS[0]}
-          echo "build rc=$rc" | tee -a /tmp/build.log
+          set -m
+          build/soong/soong_ui.bash --make-mode bacon -j3 > /tmp/build.log 2>&1 &
+          build_pid=$!
+          pgid=$build_pid
+          tail -n +1 -f /tmp/build.log &
+          tail_pid=$!
+          stopped=0
+          forced=0
+          while kill -0 "$build_pid" 2>/dev/null; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              stopped=1
+              echo "240m elapsed: sending SIGINT to whole build process group $pgid"
+              kill -INT -"$pgid" 2>/dev/null
+              break
+            fi
+            sleep 15
+          done
+          if [ "$stopped" = "1" ]; then
+            for i in $(seq 1 60); do
+              kill -0 "$build_pid" 2>/dev/null || break
+              sleep 10
+            done
+            if kill -0 "$build_pid" 2>/dev/null; then
+              forced=1
+              echo "build still active after 10m SIGINT grace; sending SIGTERM to process group"
+              kill -TERM -"$pgid" 2>/dev/null
+              for i in $(seq 1 12); do
+                kill -0 "$build_pid" 2>/dev/null || break
+                sleep 10
+              done
+            fi
+            if kill -0 "$build_pid" 2>/dev/null; then
+              forced=1
+              echo "build still active after SIGTERM grace; sending SIGKILL to process group"
+              kill -KILL -"$pgid" 2>/dev/null
+            fi
+          fi
+          wait "$build_pid"
+          rc=$?
+          for i in $(seq 1 60); do
+            kill -0 -"$pgid" 2>/dev/null || break
+            echo "waiting for build process group $pgid to empty"
+            sleep 5
+          done
+          if kill -0 -"$pgid" 2>/dev/null; then
+            forced=1
+            echo "processes remain in build group; sending SIGKILL"
+            kill -KILL -"$pgid" 2>/dev/null
+            sleep 10
+          fi
+          if pgrep -x 'ninja|soong_ui|kati|ckati' >/dev/null; then
+            echo "build processes still present:"
+            pgrep -a -x 'ninja|soong_ui|kati|ckati' || true
+            for i in $(seq 1 24); do
+              pgrep -x 'ninja|soong_ui|kati|ckati' >/dev/null || break
+              sleep 5
+            done
+          fi
+          if pgrep -x 'ninja|soong_ui|kati|ckati' >/dev/null; then
+            forced=1
+            echo "killing remaining build processes"
+            pkill -TERM -x 'ninja|soong_ui|kati|ckati' || true
+            sleep 10
+            pkill -KILL -x 'ninja|soong_ui|kati|ckati' || true
+          fi
+          kill "$tail_pid" 2>/dev/null
+          wait "$tail_pid" 2>/dev/null
+          sync
+          if [ "$stopped" = "1" ]; then rc=124; fi
+          echo "build rc=$rc forced_stop=$forced" | tee -a /tmp/build.log
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "forced_stop=$forced" >> "$GITHUB_OUTPUT"
           if [ "$rc" = "0" ]; then echo "finished=true" >> "$GITHUB_OUTPUT"; else echo "finished=false" >> "$GITHUB_OUTPUT"; fi
           exit 0
 
-      - name: Pack complete out split under 2GB
+      - name: Save complete out to draft release, part by part
+        id: save
         if: steps.build.outputs.finished == 'false'
+        timeout-minutes: 100
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PHASE: ${{ inputs.phase }}
+          BUILD_RC: ${{ steps.build.outputs.rc }}
+          FORCED_STOP: ${{ steps.build.outputs.forced_stop }}
         run: |
-          df -h
+          source /tmp/gh_asset.sh
+          if pgrep -x 'ninja|soong_ui|kati|ckati' >/dev/null; then
+            echo "ERROR: build processes still running; refusing to save out"
+            pgrep -a -x 'ninja|soong_ui|kati|ckati' || true
+            exit 1
+          fi
+          sync
+          df -h /tmp/v
           du -sh /tmp/v/out
-          find /tmp/v -mindepth 1 -maxdepth 1 ! -name out -exec rm -rf {} +
-          mkdir -p /tmp/out-parts
-          cp /tmp/volt-meta.txt /tmp/out-parts/
-          tar --sparse --sort=name --numeric-owner -cf - -C /tmp/v out | zstd -T2 -3 -c | split -b 1800M -d -a 3 - /tmp/out-parts/out.tar.zst.part-
-          cd /tmp/out-parts
-          sha256sum out.tar.zst.part-* volt-meta.txt > SHA256SUMS
-          ls -lh
-          df -h
-
-      - name: Upload saved out
-        if: steps.build.outputs.finished == 'false'
-        uses: actions/upload-artifact@v4
-        with:
-          name: volt-out-${{ github.run_id }}
-          path: /tmp/out-parts/*
-          compression-level: 0
-          retention-days: 3
-          if-no-files-found: error
+          TAG="volt-out-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "save tag: $TAG"
+          RELEASE_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f name="VOLT out save $TAG" -F draft=true -f body="Complete out/ save from phase $PHASE, run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT. Resume only if a COMPLETE asset with trusted=true exists." --jq '.id')
+          if [ -z "$RELEASE_ID" ]; then echo "ERROR: could not create draft release"; exit 1; fi
+          export RELEASE_ID
+          mkdir -p /tmp/save-work
+          export SUMS_FILE=/tmp/save-work/SHA256SUMS
+          export PARTS_TSV=/tmp/save-work/parts.tsv
+          : > "$SUMS_FILE"
+          : > "$PARTS_TSV"
+          grep -v -E '^(saved_|build_rc=|forced_stop=|out_)' /tmp/volt-meta.txt > /tmp/save-work/volt-meta.txt
+          {
+            echo "saved_from_phase=$PHASE"
+            echo "saved_run_id=$GITHUB_RUN_ID"
+            echo "saved_run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "build_rc=$BUILD_RC"
+            echo "forced_stop=$FORCED_STOP"
+            echo "out_file_count=$(find /tmp/v/out -type f | wc -l)"
+            echo "out_symlink_count=$(find /tmp/v/out -type l | wc -l)"
+            echo "out_total_bytes=$(du -sb /tmp/v/out | cut -f1)"
+            if [ -f /tmp/v/out/build_date.txt ]; then echo "out_build_date_txt=$(cat /tmp/v/out/build_date.txt)"; fi
+            if [ -f /tmp/v/out/build_number.txt ]; then echo "out_build_number_txt=$(cat /tmp/v/out/build_number.txt)"; fi
+          } >> /tmp/save-work/volt-meta.txt
+          cat /tmp/save-work/volt-meta.txt
+          tar --sparse --acls --xattrs --numeric-owner --sort=name -cpf - -C /tmp/v out | zstd -T2 -3 -c | split -b 1900M -d -a 3 --filter='bash /tmp/part_filter.sh' - out.tar.zst.part-
+          for f in /tmp/source-state.tsv.gz /tmp/pinned-manifest.xml /tmp/save-work/volt-meta.txt /tmp/build.log; do
+            name=$(basename "$f")
+            sha=$(sha256sum "$f" | cut -d' ' -f1)
+            echo "$sha  $name" >> "$SUMS_FILE"
+            upload_asset "$f"
+          done
+          upload_asset "$SUMS_FILE"
+          parts_count=$(wc -l < "$PARTS_TSV")
+          total_bytes=$(awk -F '\t' '{s += $2} END {print s}' "$PARTS_TSV")
+          sums_sha=$(sha256sum "$SUMS_FILE" | cut -d' ' -f1)
+          if [ "$FORCED_STOP" = "1" ]; then
+            marker_name=UNTRUSTED
+            trusted=false
+          else
+            marker_name=COMPLETE
+            trusted=true
+          fi
+          {
+            echo "save_id=$TAG"
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "phase=$PHASE"
+            echo "parts=$parts_count"
+            echo "total_bytes=$total_bytes"
+            echo "sums_sha256=$sums_sha"
+            echo "manifest_digest=$MANIFEST_DIGEST"
+            echo "forced_stop=$FORCED_STOP"
+            echo "trusted=$trusted"
+          } > "/tmp/save-work/$marker_name"
+          cat "/tmp/save-work/$marker_name"
+          upload_asset "/tmp/save-work/$marker_name"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "trusted=$trusted" >> "$GITHUB_OUTPUT"
+          {
+            echo "### VOLT out save"
+            echo "- Tag: $TAG"
+            echo "- Parts: $parts_count ($total_bytes bytes)"
+            echo "- Trusted for automatic resume: $trusted"
+            if [ "$trusted" = "true" ]; then echo "- Next phase: run phase 2 or 3 with resume_tag=$TAG"; else echo "- Forced stop hit active work; this save is UNTRUSTED, resume from the previous COMPLETE save instead"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -h /tmp/v
 
       - name: Collect ROM
         if: steps.build.outputs.finished == 'true'
@@ -237,6 +693,9 @@ jobs:
         if: always() && steps.build.outputs.rc != '' && steps.build.outputs.rc != '0' && steps.build.outputs.rc != '124'
         env:
           RC: ${{ steps.build.outputs.rc }}
+          SAVE_TAG: ${{ steps.save.outputs.tag }}
+          SAVE_TRUSTED: ${{ steps.save.outputs.trusted }}
         run: |
-          echo "Build failed with exit code $RC. If out was saved, rerun phase 2 with run ID ${{ github.run_id }}."
+          echo "Build failed with exit code $RC. Save tag: $SAVE_TAG trusted: $SAVE_TRUSTED"
+          if [ "$SAVE_TRUSTED" = "true" ]; then echo "Resume with phase 2 or 3 and resume_tag=$SAVE_TAG"; fi
           exit "$RC"
