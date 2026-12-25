@@ -415,6 +415,22 @@ jobs:
           cd /tmp/v
           cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* > "$GITHUB_WORKSPACE/volt-arrow-patches.tar.xz" && tar -xJf "$GITHUB_WORKSPACE/volt-arrow-patches.tar.xz" && tar -xJf "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz"
 
+      - name: VOLT update 3 removal verification
+        run: |
+          cd /tmp/v
+          echo 'VOLT: verifying override module names exist in source'
+          fail=0
+          for m in PrintSpooler BuiltInPrintService PrintRecommendationService BasicDreams PhotoTable LiveWallpapersPicker SimpleCalendar WeatherIcons OmniJaws stats Traceur; do
+            if grep -R -q -E "name: \"$m\"|LOCAL_PACKAGE_NAME := $m$|LOCAL_MODULE := $m$" --include='Android.bp' --include='Android.mk' packages vendor/arrow frameworks/base/packages 2>/dev/null; then echo "VOLT module OK: $m"; else echo "VOLT module MISSING: $m"; fail=1; fi
+          done
+          echo 'VOLT: checking atrace in vayu VINTF manifest'
+          if grep -R -n -i 'atrace' device/xiaomi/vayu/configs/vintf/ 2>/dev/null; then echo 'VOLT atrace still declared in device VINTF manifest'; fail=1; else echo 'VOLT atrace not in device VINTF manifest'; fi
+          echo 'VOLT: checking Settings entries for stats and OmniJaws'
+          if grep -R -n -i -E 'arrowos.stats|omnijaws' packages/apps/Settings/res/xml/ 2>/dev/null; then echo 'VOLT dead Settings entry found above - stopping so it can be removed exactly'; fail=1; else echo 'VOLT: no stats/omnijaws entry in Settings res/xml'; fi
+          grep -R -n -i 'weather' packages/apps/Settings/res/xml/ 2>/dev/null || true
+          if [ "$fail" != "0" ]; then echo 'VOLT verification FAILED - stopping before build'; exit 1; fi
+          echo 'VOLT verification passed'
+
       - name: Extra disk cleanup before build
         run: |
           sudo rm -rf /opt/hostedtoolcache /usr/local/lib/android /opt/ghc /usr/share/dotnet /usr/local/.ghcup /usr/share/swift /opt/az /usr/local/share/powershell ~/.cache
