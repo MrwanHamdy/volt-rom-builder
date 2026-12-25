@@ -425,9 +425,30 @@ jobs:
           done
           echo 'VOLT: checking atrace in vayu VINTF manifest'
           if grep -R -n -i 'atrace' device/xiaomi/vayu/configs/vintf/ 2>/dev/null; then echo 'VOLT atrace still declared in device VINTF manifest'; fail=1; else echo 'VOLT atrace not in device VINTF manifest'; fi
-          echo 'VOLT: checking Settings entries for stats and OmniJaws'
-          if grep -R -n -i -E 'arrowos.stats|omnijaws' packages/apps/Settings/res/xml/ 2>/dev/null; then echo 'VOLT dead Settings entry found above - stopping so it can be removed exactly'; fail=1; else echo 'VOLT: no stats/omnijaws entry in Settings res/xml'; fi
-          grep -R -n -i 'weather' packages/apps/Settings/res/xml/ 2>/dev/null || true
+          echo 'VOLT: removing dead Settings entries (stats, weather)'
+          python3 - <<'PYEOF'
+          import re, sys
+          def remove_block(path, marker):
+              s=open(path).read()
+              pat=re.compile(r'\s*<Preference\b[^>]*?(?:/>|>.*?</Preference>)', re.S)
+              removed=[]
+              def repl(m):
+                  if marker in m.group(0):
+                      removed.append(m.group(0).strip()[:300]); return ''
+                  return m.group(0)
+              s2=pat.sub(repl,s)
+              if not removed:
+                  print('VOLT entry NOT FOUND:',path,marker); sys.exit(1)
+              open(path,'w').write(s2)
+              print('VOLT removed entry from',path)
+              for r in removed: print(r)
+          remove_block('packages/apps/Settings/res/xml/privacy_dashboard_settings.xml','stats_trigger')
+          remove_block('packages/apps/Settings/res/xml/display_settings.xml','android:key="weather"')
+          PYEOF
+          if grep -q 'android.romstats' packages/apps/Settings/res/xml/privacy_dashboard_settings.xml; then echo 'VOLT stats entry still present'; fail=1; else echo 'VOLT stats entry gone'; fi
+          if grep -q 'android:key="weather"' packages/apps/Settings/res/xml/display_settings.xml; then echo 'VOLT weather entry still present'; fail=1; else echo 'VOLT weather entry gone'; fi
+          echo 'VOLT: checking ifaa boot jars'
+          if grep -R -n 'org.ifaa' device/xiaomi/vayu/*.mk | grep -v 'filter-out\|FMRadio'; then echo 'VOLT ifaa reference remains in device makefiles'; fail=1; else echo 'VOLT ifaa clean'; fi
           if [ "$fail" != "0" ]; then echo 'VOLT verification FAILED - stopping before build'; exit 1; fi
           echo 'VOLT verification passed'
 
