@@ -427,23 +427,18 @@ jobs:
           if grep -R -n -i 'atrace' device/xiaomi/vayu/configs/vintf/ 2>/dev/null; then echo 'VOLT atrace still declared in device VINTF manifest'; fail=1; else echo 'VOLT atrace not in device VINTF manifest'; fi
           echo 'VOLT: removing dead Settings entries (stats, weather)'
           python3 - <<'PYEOF'
-          import re, sys
-          def remove_block(path, marker):
-              s=open(path).read()
-              pat=re.compile(r'\s*<Preference\b[^>]*?(?:/>|>.*?</Preference>)', re.S)
-              removed=[]
-              def repl(m):
-                  if marker in m.group(0):
-                      removed.append(m.group(0).strip()[:300]); return ''
-                  return m.group(0)
-              s2=pat.sub(repl,s)
-              if not removed:
-                  print('VOLT entry NOT FOUND:',path,marker); sys.exit(1)
-              open(path,'w').write(s2)
-              print('VOLT removed entry from',path)
-              for r in removed: print(r)
-          remove_block('packages/apps/Settings/res/xml/privacy_dashboard_settings.xml','stats_trigger')
-          remove_block('packages/apps/Settings/res/xml/display_settings.xml','android:key="weather"')
+          from xml.dom import minidom
+          def drop(path, key):
+              d = minidom.parse(path)
+              hit = [e for e in d.getElementsByTagName('*') if e.getAttribute('android:key') == key]
+              if len(hit) != 1:
+                  raise SystemExit(f'{path}: expected 1 "{key}", found {len(hit)}')
+              hit[0].parentNode.removeChild(hit[0])
+              with open(path, 'w', encoding='utf-8') as f:
+                  d.writexml(f, encoding='utf-8')
+              print('VOLT removed Settings entry', key, 'from', path)
+          drop('packages/apps/Settings/res/xml/display_settings.xml', 'weather')
+          drop('packages/apps/Settings/res/xml/privacy_dashboard_settings.xml', 'stats_trigger')
           PYEOF
           if grep -q 'android.romstats' packages/apps/Settings/res/xml/privacy_dashboard_settings.xml; then echo 'VOLT stats entry still present'; fail=1; else echo 'VOLT stats entry gone'; fi
           if grep -q 'android:key="weather"' packages/apps/Settings/res/xml/display_settings.xml; then echo 'VOLT weather entry still present'; fail=1; else echo 'VOLT weather entry gone'; fi
