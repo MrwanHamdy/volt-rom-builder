@@ -407,7 +407,21 @@ jobs:
         run: |
           cd /tmp/v
           rm -rf .repo
-          rm -rf packages/apps/DeskClock packages/apps/Calendar packages/apps/Email packages/apps/Gallery2 packages/apps/QuickSearchBox packages/apps/Browser2 packages/apps/Music packages/apps/CalendarProvider packages/providers/CalendarProvider external/chromium-webview
+          rm -rf packages/apps/DeskClock packages/apps/Calendar packages/apps/Email packages/apps/Gallery2 packages/apps/QuickSearchBox packages/apps/Browser2 packages/apps/Music packages/apps/CalendarProvider packages/providers/CalendarProvider
+          # VOLT fix: external/chromium-webview MUST stay (prebuilt WebView APK;
+          # deleting it shipped a ROM with no WebView and broke Google sign-in).
+          # Only the unused non-arm64 prebuilts are dropped for disk space.
+          rm -rf external/chromium-webview/prebuilt/arm external/chromium-webview/prebuilt/x86 external/chromium-webview/prebuilt/x86_64
+          WV=external/chromium-webview/prebuilt/arm64/webview.apk
+          test -f "$WV" || { echo 'ERROR: arm64 WebView prebuilt missing'; ls -R external/chromium-webview/prebuilt || true; exit 1; }
+          WV_SIZE=$(stat -c%s "$WV")
+          echo "WebView prebuilt: $WV $WV_SIZE bytes"
+          # Claude review: existence is not enough (an LFS pointer passes it).
+          # Real AOSP arm64 webview.apk is tens of MB; require >=10MB and a
+          # valid zip/APK structure.
+          if [ "$WV_SIZE" -lt 10485760 ]; then echo "ERROR: WebView prebuilt too small ($WV_SIZE bytes), likely an LFS pointer or stub"; head -c 200 "$WV"; echo; exit 1; fi
+          unzip -t "$WV" > /tmp/webview-unzip-test.log 2>&1 || { echo 'ERROR: WebView prebuilt is not a valid APK/zip'; tail -20 /tmp/webview-unzip-test.log; exit 1; }
+          echo 'WebView prebuilt size and zip integrity OK'
           df -h .
 
       - name: Extract VOLT Arrow patches and binaries
@@ -889,6 +903,22 @@ jobs:
         if: steps.build.outputs.finished == 'true'
         run: |
           ls -lh /tmp/v/out/target/product/vayu/*vayu*.zip
+          # VOLT final WebView gate (Claude review): gate on build OUTPUT,
+          # not only source edits. WebView must be installed in the product.
+          OUT=/tmp/v/out/target/product/vayu
+          echo 'VOLT final gate: looking for installed webview.apk in product output'
+          find "$OUT" -iname 'webview.apk' -exec ls -lh {} \; | tee /tmp/webview-out.txt
+          if [ ! -s /tmp/webview-out.txt ]; then echo 'ERROR: no webview.apk in product output; ROM would ship without WebView'; exit 1; fi
+          # Claude: AOSP installs to system app/webview/webview.apk;
+          # search BOTH system and product installed-files lists.
+          for f in "$OUT"/installed-files*.txt "$OUT"/system/installed-files*.txt "$OUT"/product/installed-files*.txt; do [ -f "$f" ] && grep -i 'app/webview/webview.apk' "$f" || true; done | tee /tmp/webview-installed.txt
+          if [ ! -s /tmp/webview-installed.txt ]; then echo 'ERROR: app/webview/webview.apk not in system/product installed-files lists'; exit 1; fi
+          echo 'VOLT final WebView gate PASSED'
+          # Claude condition 1: packaged kernel must have NFC driver.
+          # Arrow kernel source builds in ROM; final packaging uses
+          # Arrow original kernel, NOT v7/update4 kernel.
+          KCFG=$(find /tmp/v/out -path '*KERNEL_OBJ/.config' 2>/dev/null | head -1)
+          if [ -n "$KCFG" ]; then grep -E '^CONFIG_NFC_NQ=y' "$KCFG" || { echo 'ERROR: CONFIG_NFC_NQ=y missing in final kernel .config'; exit 1; }; echo 'VOLT kernel NFC_NQ gate PASSED'; else echo 'WARN: kernel .config not found in out, NFC_NQ gate skipped'; fi
           df -h /tmp/v
 
       - name: Upload ROM artifact
