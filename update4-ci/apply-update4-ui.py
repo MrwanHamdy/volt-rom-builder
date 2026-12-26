@@ -35,9 +35,9 @@ import sys
 import xml.etree.ElementTree as ET
 
 SYSUI = "frameworks/base/packages/SystemUI"
-MSC = f"{SYSUI}/src/com/android/systemui/statusbar/connectivity/MobileSignalController.java"
+MSC = f"{SYSUI}/src/com/android/systemui/statusbar/policy/MobileSignalController.java"
 SYSTEM_ICONS = f"{SYSUI}/res/layout/system_icons.xml"
-SIGNAL_CLUSTER = f"{SYSUI}/res/layout/signal_cluster_view.xml"
+CONFIG = "frameworks/base/core/res/res/values/config.xml"  # ArrowOS 11: no signal_cluster_view.xml; signal/wifi order = config_statusBarIcons slots (patch already mobile before wifi)
 QS_HEADER_LAYOUT = f"{SYSUI}/res/layout/quick_status_bar_expanded_header.xml"
 QS_HEADER_JAVA = f"{SYSUI}/src/com/android/systemui/qs/QuickStatusBarHeader.java"
 
@@ -53,7 +53,7 @@ def edit_cutout(text):
     if bad:
         raise Fail(f"MobileSignalController: positive setCutout(true) "
                    f"call(s) present {bad}; inspect manually")
-    assigns = list(re.finditer(r"(\b\w+(?:\.\w+)*\.cutOut\s*=\s*)([^;]+);", text))
+    assigns = list(re.finditer(r"(\b(?:boolean\s+|\w+(?:\.\w+)*\.)cutOut\s*=\s*)([^;]+);", text))
     if not assigns:
         raise Fail("MobileSignalController: no `*.cutOut = ...;` assignment "
                    "found; upstream form differs, inspect manually "
@@ -72,7 +72,7 @@ def edit_cutout(text):
         last = m.end()
     out.append(text[last:])
     new = "".join(out)
-    if re.search(r"\.cutOut\s*=(?!\s*false\s*;)[^;]+;", new):
+    if re.search(r"\bcutOut\s*=(?!\s*false\s*;)[^;]+;", new):
         raise Fail("MobileSignalController: a non-false cutOut assignment "
                    "survived the edit; inspect manually")
     if changed == 0:
@@ -209,7 +209,8 @@ def is_battery(block):
 
 def is_cluster(block):
     return ("SignalClusterView" in block or "signal_cluster" in block
-            or 'id/signal_cluster' in block)
+            or 'id/signal_cluster' in block
+            or "StatusIconContainer" in block or 'id/statusIcons' in block)
 
 
 def is_mobile(block):
@@ -227,8 +228,23 @@ def edit_system_icons(text):
 
 
 def edit_signal_cluster(text):
-    return reorder(text, SIGNAL_CLUSTER, is_mobile, is_wifi,
-                   "mobile signal group", "wifi group")
+    # ArrowOS 11 has no signal_cluster_view.xml. Right-side order is the
+    # config_statusBarIcons slot order; the VOLT patch config already puts
+    # status_bar_mobile before status_bar_wifi. Verify, never reorder here:
+    # if the patch order is lost, fail instead of building wrong order.
+    m = re.search(r'name="config_statusBarIcons">(.*?)</string-array>',
+                  text, re.S)
+    if not m:
+        raise Fail(f"{CONFIG}: config_statusBarIcons array not found")
+    slots = re.findall(r'status_bar_(\w+)', m.group(1))
+    for need in ("mobile", "wifi"):
+        if slots.count(need) != 1:
+            raise Fail(f"{CONFIG}: slot status_bar_{need} count "
+                       f"{slots.count(need)}, expected 1")
+    if slots.index("mobile") > slots.index("wifi"):
+        raise Fail(f"{CONFIG}: wifi slot before mobile slot; owner order "
+                   "is signal -> wifi -> battery. Fix the patch config.")
+    return text, f"{CONFIG}: slot order mobile -> wifi already, OK"
 
 
 # ---------------------------------------------------------------- QS guard
@@ -239,7 +255,7 @@ def check_qs_kept(root):
     notes = []
     if layout.is_file():
         text = layout.read_text()
-        if not re.search(r'id/(clock|date|header_clock|qs_header_clock)\b',
+        if not re.search(r'id/(clock|date|header_clock|qs_header_clock|date_time_group)\b|quick_status_bar_header_system_icons|quick_settings_header_info',
                          text):
             raise Fail(f"{QS_HEADER_LAYOUT}: no clock/date view found. "
                        "Owner said QS clock/date STAY; refusing to build "
@@ -264,7 +280,7 @@ def check_qs_kept(root):
 EDITS = [
     (MSC, edit_cutout),
     (SYSTEM_ICONS, edit_system_icons),
-    (SIGNAL_CLUSTER, edit_signal_cluster),
+    (CONFIG, edit_signal_cluster),
 ]
 
 

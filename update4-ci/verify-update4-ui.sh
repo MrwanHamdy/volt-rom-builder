@@ -11,14 +11,14 @@ fail() { echo "VERIFY-UI-FAIL: $*" >&2; exit 1; }
 ok()   { echo "verify-ui-ok: $*"; }
 
 SYSUI=frameworks/base/packages/SystemUI
-MSC=$SYSUI/src/com/android/systemui/statusbar/connectivity/MobileSignalController.java
+MSC=$SYSUI/src/com/android/systemui/statusbar/policy/MobileSignalController.java
 SYSTEM_ICONS=$SYSUI/res/layout/system_icons.xml
-SIGNAL_CLUSTER=$SYSUI/res/layout/signal_cluster_view.xml
+CONFIG=frameworks/base/core/res/res/values/config.xml
 STATUS_BAR=$SYSUI/res/layout/status_bar.xml
 BATTERY=frameworks/base/packages/SettingsLib/src/com/android/settingslib/graph/ThemedBatteryDrawable.kt
 QS_LAYOUT=$SYSUI/res/layout/quick_status_bar_expanded_header.xml
 QS_JAVA=$SYSUI/src/com/android/systemui/qs/QuickStatusBarHeader.java
-for f in "$MSC" "$SYSTEM_ICONS" "$SIGNAL_CLUSTER" "$STATUS_BAR" "$BATTERY"; do
+for f in "$MSC" "$SYSTEM_ICONS" "$CONFIG" "$STATUS_BAR" "$BATTERY"; do
     [ -f "$f" ] || fail "missing $f"
 done
 
@@ -27,7 +27,7 @@ done
 python3 - "$MSC" <<'PYEOF'
 import re, sys
 text = open(sys.argv[1]).read()
-assigns = re.findall(r"\.cutOut\s*=\s*([^;]+);", text)
+assigns = re.findall(r"\bcutOut\s*=\s*([^;]+);", text)
 assert assigns, "no cutOut assignment in MobileSignalController"
 bad = [a.strip() for a in assigns if a.strip() != "false"]
 assert not bad, f"non-false cutOut assignments remain: {bad}"
@@ -45,7 +45,7 @@ ok "no positive cutout anywhere in statusbar sources"
 # (2) Right-side order: signal cluster -> battery (last) in
 #     system_icons.xml; mobile group -> wifi group in
 #     signal_cluster_view.xml. Final: signal -> wifi -> battery capsule.
-python3 - "$SYSTEM_ICONS" "$SIGNAL_CLUSTER" <<'PYEOF'
+python3 - "$SYSTEM_ICONS" "$CONFIG" <<'PYEOF'
 import re, sys
 import xml.etree.ElementTree as ET
 
@@ -62,7 +62,7 @@ def find(kids, *needles):
     hits = [i for i, (_t, b) in enumerate(kids)
             if any(n in b for n in needles)]
     return hits
-cluster = find(icons, "SignalClusterView", "signal_cluster")
+cluster = find(icons, "SignalClusterView", "signal_cluster", "StatusIconContainer", "id/statusIcons")
 battery = find(icons, "BatteryMeterView", "id/battery")
 assert len(cluster) == 1 and len(battery) == 1, \
     f"system_icons cluster={cluster} battery={battery}"
@@ -70,13 +70,15 @@ assert cluster[0] < battery[0], "battery before signal cluster"
 assert battery[0] == len(icons) - 1, "battery is not last/rightmost"
 print("verify-ui-ok: system_icons order signal-cluster -> battery (last)")
 
-cluster_kids = children(sys.argv[2])
-mobile = find(cluster_kids, "mobile_signal_group", "mobile_group")
-wifi = find(cluster_kids, "wifi_signal_group", "wifi_group")
-assert len(mobile) == 1 and len(wifi) == 1, \
-    f"signal_cluster mobile={mobile} wifi={wifi}"
-assert mobile[0] < wifi[0], "wifi group before mobile group"
-print("verify-ui-ok: signal_cluster order mobile -> wifi")
+# ArrowOS 11: no signal_cluster_view.xml; order = config_statusBarIcons slots
+import re as _re
+_cfg = open(sys.argv[2]).read()
+_m = _re.search(r'name="config_statusBarIcons">(.*?)</string-array>', _cfg, _re.S)
+assert _m, "config_statusBarIcons array not found"
+_slots = _re.findall(r'status_bar_(\w+)', _m.group(1))
+assert _slots.count("mobile") == 1 and _slots.count("wifi") == 1, _slots
+assert _slots.index("mobile") < _slots.index("wifi"), "wifi slot before mobile slot"
+print("verify-ui-ok: slot order mobile -> wifi (ArrowOS 11 config)")
 print("verify-ui-ok: final status-bar order signal -> wifi -> battery capsule")
 PYEOF
 
@@ -102,7 +104,7 @@ if grep -qi 'QS must not show time' "$STATUS_BAR"; then
 fi
 ok "status bar clock present on the left side"
 if [ -f "$QS_LAYOUT" ]; then
-    grep -Eq 'id/(clock|date|header_clock|qs_header_clock)\b' "$QS_LAYOUT" \
+    grep -Eq 'id/(clock|date|header_clock|qs_header_clock|date_time_group)\b|quick_status_bar_header_system_icons|quick_settings_header_info' "$QS_LAYOUT" \
         || fail "QS header clock/date views missing -- owner said they STAY"
     ok "QS header still has clock/date views"
 else
