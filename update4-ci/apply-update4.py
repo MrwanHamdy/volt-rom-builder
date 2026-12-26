@@ -197,7 +197,7 @@ def edit_activity_manager(text):
 
 
 EDITS = [
-    ("device/xiaomi/vayu/init/init_vayu.cpp", edit_heap),
+    ("device/xiaomi/vayu/libinit/init_vayu.cpp", edit_heap),
     ("packages/apps/Dialer/java/com/android/dialer/callrecord/res/xml/"
      "call_record_states.xml", edit_call_record),
     ("frameworks/base/core/java/android/app/ActivityManager.java",
