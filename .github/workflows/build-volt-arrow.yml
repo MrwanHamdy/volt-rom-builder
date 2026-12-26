@@ -415,6 +415,32 @@ jobs:
           cd /tmp/v
           cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* > "$GITHUB_WORKSPACE/volt-arrow-patches.tar.xz" && tar -xJf "$GITHUB_WORKSPACE/volt-arrow-patches.tar.xz" && tar -xJf "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz"
 
+      - name: VOLT update 4 apply and verify (every phase, before source-state record)
+        run: |
+          set -euo pipefail
+          cd /tmp/v
+          # Scripts live in the patch repo under update4-ci/ and are pinned
+          # by update4_ci_sha256 in volt-meta.txt (see metadata steps).
+          # This step MUST stay before "Record or verify source content":
+          # phase 1 records the edited source, resume phases re-apply the
+          # same deterministic edits on a fresh sync and the recorded
+          # content hashes + restored timestamps then match exactly.
+          for f in apply-update4.py verify-update4.sh apply-update4-ui.py verify-update4-ui.sh; do
+            if [ ! -f "$GITHUB_WORKSPACE/update4-ci/$f" ]; then
+              echo "ERROR: update4-ci/$f missing from patch repo; refusing to build update 4 without it"
+              exit 1
+            fi
+          done
+          echo 'VOLT update4: applying ROM edits (heap 256/512, call-record eg, GamesProps low-RAM exemption)'
+          python3 "$GITHUB_WORKSPACE/update4-ci/apply-update4.py" --root "$PWD" --apply
+          echo 'VOLT update4: applying UI edits (no data x cutOut, signal-wifi-battery order, QS clock/date kept)'
+          python3 "$GITHUB_WORKSPACE/update4-ci/apply-update4-ui.py" --root "$PWD" --apply
+          echo 'VOLT update4: verifying ROM edits'
+          bash "$GITHUB_WORKSPACE/update4-ci/verify-update4.sh"
+          echo 'VOLT update4: verifying UI gates (no data x, order, battery, QS kept)'
+          bash "$GITHUB_WORKSPACE/update4-ci/verify-update4-ui.sh"
+          echo 'VOLT update4 apply+verify passed'
+
       - name: VOLT update 3 removal verification
         run: |
           cd /tmp/v
@@ -472,6 +498,9 @@ jobs:
             expected_bin=$(grep '^binaries_sha256=' /tmp/volt-meta.txt | cut -d= -f2)
             actual_bin=$(sha256sum "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz" | cut -d' ' -f1)
             if [ "$expected_bin" != "$actual_bin" ]; then echo "ERROR: binaries file differs from saved build"; exit 1; fi
+            expected_u4=$(grep '^update4_ci_sha256=' /tmp/volt-meta.txt | cut -d= -f2)
+            actual_u4=$(cat "$GITHUB_WORKSPACE/update4-ci/apply-update4.py" "$GITHUB_WORKSPACE/update4-ci/verify-update4.sh" "$GITHUB_WORKSPACE/update4-ci/apply-update4-ui.py" "$GITHUB_WORKSPACE/update4-ci/verify-update4-ui.sh" | sha256sum | cut -d' ' -f1)
+            if [ -z "$expected_u4" ] || [ "$expected_u4" != "$actual_u4" ]; then echo "ERROR: update4-ci scripts differ from saved build"; exit 1; fi
             time python3 /tmp/source_state.py verify-restore-times /tmp/v /tmp/source-state.tsv.gz
           fi
           df -h /tmp/v
@@ -489,6 +518,7 @@ jobs:
             echo "manifest_digest=$MANIFEST_DIGEST"
             echo "patch_sha256=$(cat "$GITHUB_WORKSPACE"/volt-arrow-patches.part-* | sha256sum | cut -d' ' -f1)"
             echo "binaries_sha256=$(sha256sum "$GITHUB_WORKSPACE/volt-arrow-binaries.tar.xz" | cut -d' ' -f1)"
+            echo "update4_ci_sha256=$(cat "$GITHUB_WORKSPACE/update4-ci/apply-update4.py" "$GITHUB_WORKSPACE/update4-ci/verify-update4.sh" "$GITHUB_WORKSPACE/update4-ci/apply-update4-ui.py" "$GITHUB_WORKSPACE/update4-ci/verify-update4-ui.sh" | sha256sum | cut -d' ' -f1)"
             echo "BUILD_NUMBER=$build_number"
             echo "BUILD_DATETIME=$epoch"
             echo "SOURCE_DATE_EPOCH=$epoch"
