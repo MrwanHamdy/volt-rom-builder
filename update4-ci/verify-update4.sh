@@ -7,7 +7,7 @@ set -euo pipefail
 fail() { echo "VERIFY-FAIL: $*" >&2; exit 1; }
 ok()   { echo "verify-ok: $*"; }
 
-INIT=device/xiaomi/vayu/init/init_vayu.cpp
+INIT=device/xiaomi/vayu/libinit/init_vayu.cpp
 CALLREC=packages/apps/Dialer/java/com/android/dialer/callrecord/res/xml/call_record_states.xml
 AM=frameworks/base/core/java/android/app/ActivityManager.java
 AT=frameworks/base/core/java/android/app/ActivityThread.java
