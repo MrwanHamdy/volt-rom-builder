@@ -181,4 +181,48 @@ print("verify-ok: thick font copies for all 43 destinations present once")
 PYEOF
 ok "thick Arabic/English font in every named family incl. monospace/password"
 
+
+# (e) WebView present, NFC service KEPT (Claude route 2026-12-26):
+# Google sign-in crashed with MissingWebViewPackageException because
+# the workflow deleted external/chromium-webview. NFC crash loop is
+# fixed in the KERNEL (CONFIG_NFC_NQ=y restored), so the NFC app/HAL
+# must stay in the ROM exactly as before.
+WV=external/chromium-webview/prebuilt/arm64/webview.apk
+[ -f "$WV" ] || fail "$WV missing; ROM would ship without WebView"
+WV_SIZE=$(stat -c%s "$WV")
+[ "$WV_SIZE" -ge 10485760 ] || fail "WebView prebuilt too small ($WV_SIZE bytes), likely LFS pointer/stub"
+unzip -t "$WV" >/dev/null 2>&1 || fail "WebView prebuilt is not a valid APK/zip"
+grep -Eq '^PRODUCT_PACKAGES \+= webview[[:space:]]*$' \
+    device/xiaomi/vayu/arrow_vayu.mk \
+    || fail "PRODUCT_PACKAGES += webview missing from arrow_vayu.mk"
+python3 - <<'PYEOF'
+import pathlib
+device = pathlib.Path("device/xiaomi/vayu/device.mk").read_text()
+for pkg in ["android.hardware.nfc@1.2-service", "NfcNci", "SecureElement", "Tag", "libchrome.vendor"]:
+    assert pkg in device, f"{pkg} must stay in device.mk (NFC kept, kernel driver restored)"
+over = pathlib.Path("device/xiaomi/vayu/voltx5/overrides/Android.mk").read_text()
+for pkg in ["NfcNci", "SecureElement", "android.hardware.nfc@1.2-service"]:
+    assert pkg not in over, f"{pkg} must not be overridden (NFC kept)"
+# Claude condition: old NFC filter-out entries must be gone everywhere
+arrow = pathlib.Path("device/xiaomi/vayu/arrow_vayu.mk").read_text()
+for name, text in [("arrow_vayu.mk", arrow), ("device.mk", device), ("overrides/Android.mk", over)]:
+    for line in text.splitlines():
+        if "filter-out" in line or "OVERRIDES" in line:
+            for pkg in ["NfcNci", "SecureElement", "android.hardware.nfc", "Tag"]:
+                assert pkg not in line, f"{pkg} still filtered/overridden in {name}: {line}"
+print("verify-ok: WebView prebuilt valid, NFC service kept in ROM")
+PYEOF
+ok "WebView ships in ROM, NFC service kept (kernel NFC_NQ restored)"
+
+# config_webview_packages must name EXACTLY the shipped AOSP provider
+# com.android.webview as usable (Claude GO condition 2026-12-26).
+# A config listing only Google WebView would pass a loose gate and
+# still throw MissingWebViewPackageException.
+if grep -Rqs 'com\.android\.webview' \
+    frameworks/base/core/res/res/values/ vendor/arrow/overlay/ device/xiaomi/vayu/ 2>/dev/null; then
+  echo "verify-ok: config_webview_packages lists com.android.webview"
+else
+  fail "config_webview_packages does not list com.android.webview (exact provider required)"
+fi
+
 echo "ALL UPDATE 4 CHECKS PASSED"
