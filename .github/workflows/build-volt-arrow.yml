@@ -447,11 +447,11 @@ jobs:
           done
           echo 'VOLT update4: applying ROM edits (heap 256/512, call-record eg, GamesProps low-RAM exemption)'
           python3 "$GITHUB_WORKSPACE/update4-ci/apply-update4.py" --root "$PWD" --apply
-          echo 'VOLT update4: applying UI edits (no data x cutOut, signal-wifi-battery order, QS clock/date kept)'
+          echo 'VOLT update4: applying UI edits (stock battery/wifi/data, only no data x cutOut, QS clock/date kept)'
           python3 "$GITHUB_WORKSPACE/update4-ci/apply-update4-ui.py" --root "$PWD" --apply
           echo 'VOLT update4: verifying ROM edits'
           bash "$GITHUB_WORKSPACE/update4-ci/verify-update4.sh"
-          echo 'VOLT update4: verifying UI gates (no data x, order, battery, QS kept)'
+          echo 'VOLT update4: verifying UI gates (stock status bar, no data x, QS kept)'
           bash "$GITHUB_WORKSPACE/update4-ci/verify-update4-ui.sh"
           echo 'VOLT update4 apply+verify passed'
 
