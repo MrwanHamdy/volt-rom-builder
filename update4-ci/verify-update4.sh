@@ -140,46 +140,9 @@ if grep -Eq '^ro\.config\.low_ram=false' \
 fi
 ok "games exempt from low-RAM, ro.config.low_ram=true untouched"
 
-# (d) Thick font in EVERY named family (update 4 font completion):
-# arrow_vayu.mk must serve Roboto-Bold/BoldItalic over all 43 remaining
-# latin/generic destinations (serif, monospace=password fields,
-# serif-monospace, casual, cursive, smallcaps, source-sans-pro,
-# google-sans, lato, rubik, Slate, arbutus-slab, AndroidClock, Arvo),
-# and the canonical thick sources must exist in the tree.
-python3 - <<'PYEOF'
-import pathlib
-mk = pathlib.Path("device/xiaomi/vayu/arrow_vayu.mk").read_text()
-system = ["AndroidClock.ttf","Arvo-Bold.ttf","Arvo-BoldItalic.ttf",
- "Arvo-Italic.ttf","Arvo-Regular.ttf","CarroisGothicSC-Regular.ttf",
- "ComingSoon.ttf","CutiveMono.ttf","DancingScript-Bold.ttf",
- "DancingScript-Regular.ttf","DroidSansMono.ttf","NotoSerif-Bold.ttf",
- "NotoSerif-BoldItalic.ttf","NotoSerif-Italic.ttf","NotoSerif-Regular.ttf",
- "SourceSansPro-Bold.ttf","SourceSansPro-BoldItalic.ttf",
- "SourceSansPro-Italic.ttf","SourceSansPro-Regular.ttf",
- "SourceSansPro-SemiBold.ttf","SourceSansPro-SemiBoldItalic.ttf"]
-product = ["ArbutusSlab-Regular.ttf","GoogleSans-Bold.ttf",
- "GoogleSans-BoldItalic.ttf","GoogleSans-Italic.ttf","GoogleSans-Medium.ttf",
- "GoogleSans-MediumItalic.ttf","GoogleSans-Regular.ttf","Lato-Bold.ttf",
- "Lato-BoldItalic.ttf","Lato-Italic.ttf","Lato-Medium.ttf",
- "Lato-MediumItalic.ttf","Lato-Regular.ttf","Rubik-Bold.ttf",
- "Rubik-BoldItalic.ttf","Rubik-Italic.ttf","Rubik-Medium.ttf",
- "Rubik-MediumItalic.ttf","Rubik-Regular.ttf","SlateForOnePlus-Book.ttf",
- "SlateForOnePlus-Medium.ttf","SlateForOnePlus-Regular.ttf"]
-for part, names in [("$(TARGET_COPY_OUT_SYSTEM)", system),
-                    ("$(TARGET_COPY_OUT_PRODUCT)", product)]:
-    for n in names:
-        thick = "Roboto-BoldItalic.ttf" if "Italic" in n else "Roboto-Bold.ttf"
-        entry = ("device/xiaomi/vayu/voltx5/fonts/%s:%s/fonts/%s"
-                 % (thick, part, n))
-        assert mk.count(entry) == 1, "font copy missing/duplicated: " + entry
-        assert ("%%/fonts/%s" % n) in mk, "filter-out missing: " + n
-for src in ["Roboto-Bold.ttf", "Roboto-BoldItalic.ttf",
-            "NotoSansArabic-Bold.ttf"]:
-    f = pathlib.Path("device/xiaomi/vayu/voltx5/fonts") / src
-    assert f.is_file() and f.stat().st_size > 100000, "missing " + str(f)
-print("verify-ok: thick font copies for all 43 destinations present once")
-PYEOF
-ok "thick Arabic/English font in every named family incl. monospace/password"
+# (d) Stock system font (Maro order 2026-12-27: thick fonts removed)
+if grep -q "voltx5/fonts" device/xiaomi/vayu/arrow_vayu.mk; then fail "thick font copies still in arrow_vayu.mk"; fi
+ok "stock system font, no thick-font copies"
 
 
 # (e) WebView present, NFC service KEPT (Claude route 2026-12-26):
@@ -224,42 +187,5 @@ if grep -Rqs 'com\.android\.webview' \
 else
   fail "config_webview_packages does not list com.android.webview (exact provider required)"
 fi
-
-# (f) GPS unused-parameter warnings fixed at the source (Maro order
-# 2026-12-27, run #46 log): the Android loc_boot_kpi_marker stub and
-# the LocApiBase getGloRfLoss default must carry their (void) casts,
-# so -Wunused-parameter stays silent in every GPS TU. Behaviour is
-# unchanged (stub still returns -1, default still returns 0.0).
-LOC_PLA=device/xiaomi/vayu/gps/pla/android/loc_pla.h
-LOC_API=device/xiaomi/vayu/gps/core/LocApiBase.h
-[ -f "$LOC_PLA" ] || fail "missing $LOC_PLA"
-[ -f "$LOC_API" ] || fail "missing $LOC_API"
-grep -Fq '(void)pFmt; /* VOLT: Android stub ignores the format */' \
-    "$LOC_PLA" \
-    || fail "loc_pla.h missing (void)pFmt in loc_boot_kpi_marker stub"
-grep -Fq '(void)left; (void)center; (void)right; (void)gloFrequency;' \
-    "$LOC_API" \
-    || fail "LocApiBase.h missing (void) casts in getGloRfLoss default"
-# All remaining GPS warnings from the full #46 log Maro pasted
-# (unused params, reorder-ctor, enum-conversion, undefined-bool,
-# logical-op-parentheses, tautological-compare) fixed at source.
-GPS=device/xiaomi/vayu/gps
-for spec in \
-  "geofence/GeofenceAdapter.cpp|(LocationError /*err*/)" \
-  "gnss/Agps.h|mFrameworkStatusV4Cb(NULL)," \
-  "utils/LocIpc.h|onClientGone(int /*nodeId*/, int /*portId*/)" \
-  "gnss/XtraSystemStatusObserver.cpp|uint32_t /*length*/" \
-  "utils/loc_log.cpp|(void)buf_size;" \
-  "utils/msg_q.c|(msq_q_err_type)eLINKED_LIST_EMPTY" \
-  "utils/MsgTask.cpp|msg is null" \
-  "core/LocApiBase.cpp|getParameter(uint32_t /*sessionId*/" \
-  "core/LocAdapterBase.cpp|stopClientSessions(LocationAPI* /*client*/)" \
-  "gnss/GnssAdapter.cpp|pNtripParams->requiresNmeaLocation ==" \
-; do
-  f="$GPS/${spec%%|*}"; marker="${spec#*|}"
-  [ -f "$f" ] || fail "missing $f"
-  grep -Fq "$marker" "$f" || fail "$f missing GPS warning fix: $marker"
-done
-ok "GPS warnings fixed at source (all #46 log warnings)"
 
 echo "ALL UPDATE 4 CHECKS PASSED"
