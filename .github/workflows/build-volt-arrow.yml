@@ -445,7 +445,7 @@ jobs:
               exit 1
             fi
           done
-          echo 'VOLT update4: applying ROM edits (heap 256/512, call-record eg, GamesProps low-RAM exemption)'
+          echo 'VOLT update4: applying ROM edits (heap 256/512, GPS warning fixes, call-record eg, GamesProps low-RAM exemption)'
           python3 "$GITHUB_WORKSPACE/update4-ci/apply-update4.py" --root "$PWD" --apply
           echo 'VOLT update4: applying UI edits (stock battery/wifi/data, only no data x cutOut, QS clock/date kept)'
           python3 "$GITHUB_WORKSPACE/update4-ci/apply-update4-ui.py" --root "$PWD" --apply
