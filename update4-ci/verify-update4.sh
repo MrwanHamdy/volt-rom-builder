@@ -225,4 +225,41 @@ else
   fail "config_webview_packages does not list com.android.webview (exact provider required)"
 fi
 
+# (f) GPS unused-parameter warnings fixed at the source (Maro order
+# 2026-12-27, run #46 log): the Android loc_boot_kpi_marker stub and
+# the LocApiBase getGloRfLoss default must carry their (void) casts,
+# so -Wunused-parameter stays silent in every GPS TU. Behaviour is
+# unchanged (stub still returns -1, default still returns 0.0).
+LOC_PLA=device/xiaomi/vayu/gps/pla/android/loc_pla.h
+LOC_API=device/xiaomi/vayu/gps/core/LocApiBase.h
+[ -f "$LOC_PLA" ] || fail "missing $LOC_PLA"
+[ -f "$LOC_API" ] || fail "missing $LOC_API"
+grep -Fq '(void)pFmt; /* VOLT: Android stub ignores the format */' \
+    "$LOC_PLA" \
+    || fail "loc_pla.h missing (void)pFmt in loc_boot_kpi_marker stub"
+grep -Fq '(void)left; (void)center; (void)right; (void)gloFrequency;' \
+    "$LOC_API" \
+    || fail "LocApiBase.h missing (void) casts in getGloRfLoss default"
+# All remaining GPS warnings from the full #46 log Maro pasted
+# (unused params, reorder-ctor, enum-conversion, undefined-bool,
+# logical-op-parentheses, tautological-compare) fixed at source.
+GPS=device/xiaomi/vayu/gps
+for spec in \
+  "geofence/GeofenceAdapter.cpp|(LocationError /*err*/)" \
+  "gnss/Agps.h|mFrameworkStatusV4Cb(NULL)," \
+  "utils/LocIpc.h|onClientGone(int /*nodeId*/, int /*portId*/)" \
+  "gnss/XtraSystemStatusObserver.cpp|uint32_t /*length*/" \
+  "utils/loc_log.cpp|(void)buf_size;" \
+  "utils/msg_q.c|(msq_q_err_type)eLINKED_LIST_EMPTY" \
+  "utils/MsgTask.cpp|msg is null" \
+  "core/LocApiBase.cpp|getParameter(uint32_t /*sessionId*/" \
+  "core/LocAdapterBase.cpp|stopClientSessions(LocationAPI* /*client*/)" \
+  "gnss/GnssAdapter.cpp|pNtripParams->requiresNmeaLocation ==" \
+; do
+  f="$GPS/${spec%%|*}"; marker="${spec#*|}"
+  [ -f "$f" ] || fail "missing $f"
+  grep -Fq "$marker" "$f" || fail "$f missing GPS warning fix: $marker"
+done
+ok "GPS warnings fixed at source (all #46 log warnings)"
+
 echo "ALL UPDATE 4 CHECKS PASSED"
