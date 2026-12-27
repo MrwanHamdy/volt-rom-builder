@@ -647,13 +647,14 @@ jobs:
           export USE_CCACHE=0
           export MALLOC_ARENA_MAX=2
           export BUILD_NUMBER BUILD_DATETIME SOURCE_DATE_EPOCH KBUILD_BUILD_TIMESTAMP KBUILD_BUILD_USER KBUILD_BUILD_HOST BUILD_USERNAME BUILD_HOSTNAME
-          deadline=$((JOB_START_EPOCH + 240 * 60))
+          if [ "$PHASE" = "1" ]; then BUILD_LIMIT_MIN=240; else BUILD_LIMIT_MIN=330; fi
+          deadline=$((JOB_START_EPOCH + BUILD_LIMIT_MIN * 60))
           now=$(date +%s)
           remaining=$((deadline - now))
-          echo "Phase $PHASE: m bacon -j3, build stop at elapsed 240m, remaining ${remaining}s"
+          echo "Phase $PHASE: m bacon -j3, build stop at elapsed ${BUILD_LIMIT_MIN}m, remaining ${remaining}s"
           echo "BUILD_NUMBER=$BUILD_NUMBER BUILD_DATETIME=$BUILD_DATETIME"
           if [ "$remaining" -lt 1800 ]; then
-            echo "ERROR: less than 30 minutes of build budget left before the 240m stop; not starting a build that cannot be saved in time"
+            echo "ERROR: less than 30 minutes of build budget left before the ${BUILD_LIMIT_MIN}m stop; not starting a build that cannot be saved in time"
             echo "rc=1" >> "$GITHUB_OUTPUT"
             echo "finished=false" >> "$GITHUB_OUTPUT"
             echo "forced_stop=0" >> "$GITHUB_OUTPUT"
@@ -675,7 +676,7 @@ jobs:
           while kill -0 "$build_pid" 2>/dev/null; do
             if [ "$(date +%s)" -ge "$deadline" ]; then
               stopped=1
-              echo "240m elapsed: sending SIGINT to whole build process group $pgid"
+              echo "${BUILD_LIMIT_MIN}m elapsed: sending SIGINT to whole build process group $pgid"
               kill -INT -"$pgid" 2>/dev/null
               break
             fi
