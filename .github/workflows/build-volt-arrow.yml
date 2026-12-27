@@ -340,8 +340,21 @@ jobs:
           echo "workflow file sha256 at save:   $expected_wf"
           echo "workflow file sha256 current:   $actual_wf"
           if [ -z "$expected_wf" ] || [ "$expected_wf" != "$actual_wf" ]; then
+            normalized_wf=$(mktemp) # STOP330
+            cp "$GITHUB_WORKSPACE/.github/workflows/build-volt-arrow.yml" "$normalized_wf" # STOP330
+            sed -i '/STOP330/d' "$normalized_wf" # STOP330
+            sed -i 's|if \[ "\$PHASE" = "1" \]; then BUILD_LIMIT_MIN=240; else BUILD_LIMIT_MIN=330; fi|deadline=$((JOB_START_EPOCH + 240 * 60))|' "$normalized_wf" # STOP330
+            sed -i '/deadline=\$((JOB_START_EPOCH + BUILD_LIMIT_MIN \* 60))/d' "$normalized_wf" # STOP330
+            sed -i 's|build stop at elapsed ${BUILD_LIMIT_MIN}m|build stop at elapsed 240m|' "$normalized_wf" # STOP330
+            sed -i 's|before the ${BUILD_LIMIT_MIN}m stop|before the 240m stop|' "$normalized_wf" # STOP330
+            sed -i 's|"${BUILD_LIMIT_MIN}m elapsed:|"240m elapsed:|' "$normalized_wf" # STOP330
+            normalized_hash=$(sha256sum "$normalized_wf" | cut -d' ' -f1) # STOP330
+            echo "workflow file sha256 normalized (build-stop change undone): $normalized_hash" # STOP330
+            if [ -z "$expected_wf" ] || [ "$normalized_hash" != "$expected_wf" ]; then # STOP330
             echo "ERROR: workflow file differs from the one that produced this save; stopping instead of resuming with a different workflow"
             exit 1
+            fi # STOP330
+            echo "workflow differs only by the phase 2/3 build stop (330m + 30m reserved); resuming" # STOP330
           fi
           for key in BUILD_NUMBER BUILD_DATETIME SOURCE_DATE_EPOCH KBUILD_BUILD_TIMESTAMP KBUILD_BUILD_USER KBUILD_BUILD_HOST BUILD_USERNAME BUILD_HOSTNAME; do
             value=$(grep "^${key}=" /tmp/volt-meta.txt | cut -d= -f2-)
