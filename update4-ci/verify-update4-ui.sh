@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# VOLT update4 rebuild UI gate -- STOCK status bar (Maro, 2026-12-27).
-# Battery / wifi / mobile-data icons must be stock (update3 contents);
-# the ONLY status-bar change is no "x" on mobile data (cutOut=false).
+# VOLT run56 battery-design UI gate (Maro, 2026-12-28).
+# Approved battery only; wifi/data/layout/dimens/spacing/clock unchanged.
 # QS clock and date must STAY. Run from the synced source root AFTER
 # extracting the patch archive and apply-update4-ui.py --apply.
 # Any failure exits non-zero BEFORE build. Read-only.
@@ -43,10 +42,8 @@ if grep -rn --include='*.java' --include='*.kt' \
 fi
 ok "no positive cutout anywhere in statusbar sources"
 
-# (2) Stock battery/wifi/data: none of the update4 capsule/vector mods
-#     may be present. Every modded file carried a "VOLT update4" marker
-#     (and the capsule its charging green); stock files carry neither.
-for f in "$BATTERY" "$CONFIG" "$DIMENS" "$STATUS_BAR" \
+# (2) Approved battery design; all other status-bar files unchanged.
+for f in "$CONFIG" "$DIMENS" "$STATUS_BAR" \
          "$DRAWABLES"/ic_wifi_signal_*.xml \
          "$DRAWABLES"/ic_signal_cellular_*.xml; do
     [ -f "$f" ] || fail "missing stock icon file $f"
@@ -54,15 +51,31 @@ for f in "$BATTERY" "$CONFIG" "$DIMENS" "$STATUS_BAR" \
         fail "update4 status-bar mod still present in $f (must be stock)"
     fi
 done
-if grep -q '248A3D' "$BATTERY"; then
-    fail "capsule charging green #248A3D still in ThemedBatteryDrawable"
-fi
-# BatteryMeterView stock form: external percent returns while charging
-# (the capsule-only condition must be gone).
-if grep -q 'drawPercentOnly && !drawPercentInside' "$BATTERY_VIEW"; then
-    fail "capsule percent condition still in BatteryMeterView (must be stock)"
-fi
-ok "battery/wifi/data icons stock, no capsule/vector mods"
+python3 - "$BATTERY" "$BATTERY_VIEW" "$DIMENS" "$STATUS_BAR" <<'PYEOF'
+import re, sys
+battery, view, dimens, status = [open(p).read() for p in sys.argv[1:]]
+for needle in ["VOLT battery design 2026-12-28", "Color.BLACK",
+               "0xFF22C55E", "Color.WHITE", "body.centerX()",
+               "body.centerY()", "batteryLevel.toString()"]:
+    assert needle in battery, f"battery design missing {needle}"
+draw = battery.split("override fun draw",1)[1].split("private fun batteryColorForLevel",1)[0]
+for banned in ["scaledBolt", "scaledPlus", "!charging && showPercent", '"%"']:
+    assert banned not in draw, f"battery draw still contains {banned}"
+for needle in ["VOLT battery design 2026-12-28",
+               "mBatteryStyle = BATTERY_STYLE_PORTRAIT",
+               "removeBatteryPercentView();",
+               "mThemedDrawable.setShowPercent(true);"]:
+    assert needle in view, f"BatteryMeterView missing {needle}"
+update = view.split("private void updateShowPercent()",1)[1].split("public void setIsQsHeader",1)[0]
+assert "loadPercentView" not in update and "addView" not in update, "external percent view can return"
+assert '<dimen name="status_bar_battery_icon_width">25.0dp</dimen>' in dimens
+assert '<dimen name="status_bar_battery_icon_height">12.0dp</dimen>' in dimens
+assert status.count('android:fontFamily="sans-serif-medium"') == 1
+assert status.count('android:textStyle="bold"') == 1
+assert '@+id/clock' in status
+print("verify-ui-ok: approved battery, 25x12dp, spacing/layout/clock unchanged")
+PYEOF
+ok "approved battery design only; wifi/data stock"
 
 # (3) QS clock/date STAY (owner order, unchanged).
 if [ -f "$QS_LAYOUT" ]; then
@@ -78,4 +91,4 @@ if [ -f "$QS_JAVA" ]; then
     ok "QuickStatusBarHeader still references its clock"
 fi
 
-echo "ALL UPDATE 4 UI CHECKS PASSED (stock status bar, no data x)"
+echo "ALL BATTERY-DESIGN UI CHECKS PASSED (approved battery, no data x)"
