@@ -514,7 +514,7 @@ jobs:
       - name: Apply K7-Q overlay integration (every phase, before source-state record)
         run: |
           set -euo pipefail
-          tar -xJf "$GITHUB_WORKSPACE/volt-k7q-overlay-fixed8.tar.xz" -C "$GITHUB_WORKSPACE"
+          tar -xJf "$GITHUB_WORKSPACE/volt-k7q-overlay-fixed9.tar.xz" -C "$GITHUB_WORKSPACE"
           python3 "$GITHUB_WORKSPACE/volt-k7q-rom-integration/apply-k7q.py" --root /tmp/v --overlay "$GITHUB_WORKSPACE/volt-k7q-rom-integration"
       - name: Record or verify source content and exact timestamps
         env:
