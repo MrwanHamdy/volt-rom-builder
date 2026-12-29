@@ -511,6 +511,11 @@ jobs:
           cd /tmp/v
           echo 'Dropping dangling instrumentation test refs (removed Calendar/printer/NFC/FM radio/ANT/GCam/Chinese payment/stock apps):'; grep -nE 'Calendar|Print|Nfc|NFC|FmRadio|Radio|AntHal|ANT|GCam|Camera|AliPay|WeChat|Payment|DeskClock|Gallery|Messaging|QuickSearch|Browser2|Music|Email' platform_testing/build/tasks/tests/instrumentation_test_list.mk || true; echo 'VOLT: disabling platform_testing entirely'; for f in platform_testing/build/tasks/tests/*_test_list.mk vendor/*/build/tasks/tests/*_test_list.mk; do [ -f "$f" ] || continue; echo "VOLT clearing $f"; echo '# VOLT cleared' > "$f"; done; echo 'instrumentation_tests :=' > platform_testing/build/tasks/tests/instrumentation_test_list.mk; echo 'platform_tests :=' > platform_testing/build/tasks/tests/platform_test_list.mk; echo '# VOLT platform_testing disabled' > platform_testing/build/tasks/platform_tests.mk; grep -R -l -E 'Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment' --include='*_test_list.mk' --include='*tests*.mk' build/make/core/tasks vendor/arrow device 2>/dev/null | while read f; do echo "VOLT sweeping $f"; sed -i -E '/Calendar|Contacts|DeskClock|Email|Messaging|Gallery|QuickSearch|Browser2|Music|Print|Nfc|NFC|FmRadio|AntHal|GCam|Camera|AliPay|WeChat|Payment/d' "$f"; done; grep -R -n -E 'CalendarTests|ContactsTests' platform_testing/build build/make/core/tasks 2>/dev/null || echo 'VOLT: no dangling Calendar/Contacts test refs left'; cat platform_testing/build/tasks/tests/instrumentation_test_list.mk platform_testing/build/tasks/tests/platform_test_list.mk platform_testing/build/tasks/platform_tests.mk
 
+      - name: Apply K7-Q overlay integration (every phase, before source-state record)
+        run: |
+          set -euo pipefail
+          tar -xJf "$GITHUB_WORKSPACE/volt-k7q-overlay.tar.xz" -C "$GITHUB_WORKSPACE"
+          python3 "$GITHUB_WORKSPACE/volt-k7q-rom-integration/apply-k7q.py" --root /tmp/v --overlay "$GITHUB_WORKSPACE/volt-k7q-rom-integration"
       - name: Record or verify source content and exact timestamps
         env:
           PHASE: ${{ inputs.phase }}
