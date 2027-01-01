@@ -72,9 +72,6 @@ jobs:
             -v /mnt/build:/build \
             -v "$GITHUB_WORKSPACE:/builder:ro" \
             -e DEBIAN_FRONTEND=noninteractive \
-            -e USE_CCACHE=1 \
-            -e CCACHE_DIR=/build/ccache \
-            -e CCACHE_EXEC=/usr/bin/ccache \
             ubuntu:20.04 bash -euxo pipefail -c '
             apt-get update
             apt-get install -y --no-install-recommends \
@@ -135,11 +132,13 @@ jobs:
             grep -n "high_fps" device/xiaomi/vayu/properties/default.mk
             export WITH_GMS=false
             export ARROW_GAPPS=false
-            export USE_CCACHE=1
-            export CCACHE_DIR=/build/ccache
-            ccache -M 20G || true
             set +u
             . build/envsetup.sh
+            test -f device/xiaomi/vayu/arrow_vayu.mk
+            test -d vendor/xiaomi/vayu
+            test -d kernel/xiaomi/vayu
+            df -h /build
+            free -g
             python --version
           lunch arrow_vayu-userdebug
             set +e
