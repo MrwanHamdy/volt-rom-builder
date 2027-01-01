@@ -25,6 +25,11 @@ jobs:
       RESUME_TAG: ${{ inputs.resume_tag }}
       DEBIAN_FRONTEND: noninteractive
     steps:
+      - name: Record job start time
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          date -u +"Job start recorded: %Y-%m-%dT%H:%M:%SZ"
+
       - name: Checkout builder repo
         uses: actions/checkout@v4
 
@@ -66,9 +71,13 @@ jobs:
           sudo chown root:root /mnt/build /mnt/build/arrow
           rm -rf /mnt/build/resume
           df -h /mnt/build
+          echo "=== Restored checkpoint proof ==="
+          sudo du -sh /mnt/build/arrow/out
+          sudo find /mnt/build/arrow/out -type f | wc -l
+          ls -lah /mnt/build/arrow/out/.ninja_log /mnt/build/arrow/out/.ninja_deps || true
           ls /mnt/build/arrow/out/target/product/vayu/ || true
 
-      - name: Sync, patch and build in Ubuntu 20.04 container (build max 5h)
+      - name: Sync, patch and build in Ubuntu 20.04 container (stop at 5h total, reserve 1h)
         run: |
           set -euxo pipefail
           docker run --rm --privileged \
@@ -77,6 +86,7 @@ jobs:
             -e DEBIAN_FRONTEND=noninteractive \
             -e USER=root \
             -e RESUME_TAG="$RESUME_TAG" \
+            -e JOB_START_EPOCH="$JOB_START_EPOCH" \
             ubuntu:20.04 bash -euxo pipefail -c '
             apt-get update
             apt-get install -y --no-install-recommends \
@@ -109,14 +119,23 @@ jobs:
           <?xml version="1.0" encoding="UTF-8"?>
           <manifest>
             <remote name="arrowos-devices" fetch="https://github.com/ArrowOS-Devices" />
-            <project name="android_device_xiaomi_vayu" path="device/xiaomi/vayu" remote="arrowos-devices" revision="arrow-11.0" />
-            <project name="android_vendor_xiaomi_vayu" path="vendor/xiaomi/vayu" remote="arrowos-devices" revision="arrow-11.0" />
-            <project name="android_kernel_xiaomi_vayu" path="kernel/xiaomi/vayu" remote="arrowos-devices" revision="arrow-11.0" />
-            <project name="android_packages_apps_GCamGOPrebuilt" path="packages/apps/GCamGOPrebuilt" remote="arrowos-devices" revision="arrow-11.0" />
-            <project name="android_hardware_xiaomi" path="hardware/xiaomi" remote="arrowos-devices" revision="arrow-11.0" />
+            <project name="android_device_xiaomi_vayu" path="device/xiaomi/vayu" remote="arrowos-devices" revision="b13ee09ff880aeec3661178ec7b2faf650240afe" upstream="arrow-11.0" />
+            <project name="android_vendor_xiaomi_vayu" path="vendor/xiaomi/vayu" remote="arrowos-devices" revision="571b55d88813a9a0c0397594b34eb8577584f0c7" upstream="arrow-11.0" />
+            <project name="android_kernel_xiaomi_vayu" path="kernel/xiaomi/vayu" remote="arrowos-devices" revision="f011779c8859122aba95ab7d1e92bf38d989788d" upstream="arrow-11.0" />
+            <project name="android_packages_apps_GCamGOPrebuilt" path="packages/apps/GCamGOPrebuilt" remote="arrowos-devices" revision="e92c82a7e53dd5f2a1a5ae834a463bfb5c9f1e89" upstream="arrow-11.0" />
+            <project name="android_hardware_xiaomi" path="hardware/xiaomi" remote="arrowos-devices" revision="d865b86327017fcc5be6658943f38163eb5e2c1f" upstream="arrow-11.0" />
           </manifest>
           XML
             repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune
+            if [ -n "$RESUME_TAG" ]; then
+              echo "=== Source projects changed after run 13 build start ==="
+              CHANGED_PROJECTS=$(repo forall -c "test \$(git log -1 --format=%ct) -lt 1798803585 || echo \$REPO_PATH")
+              echo "$CHANGED_PROJECTS"
+              if [ -n "$CHANGED_PROJECTS" ]; then
+                echo "::error::Source changed after run 13; refusing to mix it with restored checkpoint"
+                exit 1
+              fi
+            fi
             echo "=== Applying VOLT patches ==="
             mkdir -p /tmp/patches
             tar -xzf /builder/volt-patches.tar.gz -C /tmp/patches
@@ -151,8 +170,28 @@ jobs:
             free -g
             python --version
           lunch arrow_vayu-userdebug
+            NOW_EPOCH=$(date +%s)
+            BUILD_DEADLINE_EPOCH=$((JOB_START_EPOCH + 18000))
+            BUILD_TIMEOUT=$((BUILD_DEADLINE_EPOCH - NOW_EPOCH))
+            echo "=== Build clock ==="
+            echo "JOB_START_EPOCH=$JOB_START_EPOCH"
+            echo "NOW_EPOCH=$NOW_EPOCH"
+            echo "BUILD_DEADLINE_EPOCH=$BUILD_DEADLINE_EPOCH"
+            echo "BUILD_TIMEOUT_SECONDS=$BUILD_TIMEOUT"
+            if [ -n "$RESUME_TAG" ]; then
+              echo "=== Resume proof before build ==="
+              echo "RESUME_TAG=$RESUME_TAG"
+              du -sh out
+              find out -type f | wc -l
+              ls -lah out/.ninja_log out/.ninja_deps || true
+            fi
+            if [ "$BUILD_TIMEOUT" -le 0 ]; then
+              echo "::warning::Five-hour total limit already reached before build command, checkpoint will be saved"
+              echo "BUILD_RC=124" > /build/build_rc.txt
+              exit 0
+            fi
             set +e
-            timeout -k 60 16200 build/soong/soong_ui.bash --make-mode -j"$(nproc)" bacon
+            timeout -k 60 "$BUILD_TIMEOUT" build/soong/soong_ui.bash --make-mode -j"$(nproc)" bacon
             rc=$?
             set -e
             echo "BUILD_RC=$rc" > /build/build_rc.txt
@@ -173,7 +212,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: VOLT-ArrowOS11-nonGo-vayu
-          path: /mnt/build/arrow/out/target/product/vayu/*.zip
+          path: |
+            /mnt/build/arrow/out/target/product/vayu/*.zip
+            /mnt/build/arrow/out/target/product/vayu/boot.img
+            /mnt/build/arrow/out/target/product/vayu/dtbo.img
           if-no-files-found: ignore
           retention-days: 14
 
@@ -184,8 +226,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euxo pipefail
-          if ls /mnt/build/arrow/out/target/product/vayu/*.zip >/dev/null 2>&1; then
-            echo "ROM finished, no checkpoint needed"
+          if grep -qx 'BUILD_RC=0' /mnt/build/build_rc.txt 2>/dev/null; then
+            echo "ROM finished successfully, no checkpoint needed"
             exit 0
           fi
           if [ ! -d /mnt/build/arrow/out ]; then
