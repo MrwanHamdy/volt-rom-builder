@@ -1,0 +1,131 @@
+name: Build VOLT ArrowOS 11 non-Go vayu
+
+on:
+  workflow_dispatch:
+    inputs:
+      resume_tag:
+        description: "Optional release tag to resume from (ccache/source archive)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: volt-arrowos11-vayu
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build VOLT ArrowOS 11 non-Go vayu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      RESUME_TAG: ${{ inputs.resume_tag }}
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune -af || true
+          df -h
+
+      - name: Create btrfs compressed disk
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs
+          sudo mkdir -p /mnt/build /mnt/volt
+          # Sparse image on the runner disk, mounted as compressed btrfs.
+          sudo truncate -s 110G /mnt/volt-btrfs.img
+          sudo mkfs.btrfs -f /mnt/volt-btrfs.img
+          sudo mount -o loop,compress=zstd:3,noatime /mnt/volt-btrfs.img /mnt/build
+          sudo chmod 777 /mnt/build
+          mkdir -p /mnt/build/arrow /mnt/build/ccache
+          df -h /mnt/build
+          mount | grep /mnt/build
+
+      - name: Restore resume archive if requested
+        if: ${{ inputs.resume_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          echo "Resuming from tag: $RESUME_TAG"
+          mkdir -p /mnt/build/resume
+          gh release download "$RESUME_TAG" --dir /mnt/build/resume || echo "No release assets found for $RESUME_TAG; continuing with a fresh sync."
+          ls -lah /mnt/build/resume || true
+          for archive in /mnt/build/resume/*.tar.zst /mnt/build/resume/*.tar.gz /mnt/build/resume/*.tgz; do
+            [ -e "$archive" ] || continue
+            echo "Extracting $archive"
+            tar -xf "$archive" -C /mnt/build || true
+          done
+          df -h /mnt/build
+
+      - name: Sync and build in Ubuntu 20.04 container
+        run: |
+          set -euxo pipefail
+          docker run --rm --privileged \
+            -v /mnt/build:/build \
+            -v "$GITHUB_WORKSPACE:/builder:ro" \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e USE_CCACHE=1 \
+            -e CCACHE_DIR=/build/ccache \
+            -e CCACHE_EXEC=/usr/bin/ccache \
+            ubuntu:20.04 bash -euxo pipefail -c '
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                bc bison build-essential ca-certificates ccache curl flex \
+                g++-multilib gcc-multilib git gnupg gperf imagemagick \
+                lib32ncurses5-dev lib32readline-dev lib32z1-dev liblz4-tool \
+                libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev libxml2 \
+                libxml2-utils lzop openjdk-8-jdk pngcrush python3 rsync \
+                schedtool squashfs-tools unzip xsltproc zip zlib1g-dev
+              echo "=== Tool check ==="
+              java -version
+              python3 --version
+              git --version
+              gcc --version | head -1
+              ccache --version | head -1
+              curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+              chmod a+x /usr/local/bin/repo
+              repo version
+              git config --global user.name "VOLT Builder"
+              git config --global user.email "volt-builder@localhost"
+              git config --global color.ui false
+              mkdir -p /build/arrow /build/ccache
+              cd /build/arrow
+              if [ ! -d .repo ]; then
+                repo init -u https://github.com/ArrowOS/android_manifest.git -b arrow-11.0 --depth=1
+              fi
+              repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune
+              # Non-Go / vanilla build: do not include Google apps.
+              export WITH_GMS=false
+              export ARROW_GAPPS=false
+              export USE_CCACHE=1
+              export CCACHE_DIR=/build/ccache
+              ccache -M 20G || true
+              . build/envsetup.sh
+              lunch arrow_vayu-userdebug
+              m bacon -j"$(nproc)"
+              ls -lah out/target/product/vayu/*.zip
+            '
+
+      - name: Show build output
+        if: always()
+        run: |
+          df -h /mnt/build || true
+          ls -lah /mnt/build/arrow/out/target/product/vayu/ || true
+
+      - name: Upload ROM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VOLT-ArrowOS11-nonGo-vayu
+          path: /mnt/build/arrow/out/target/product/vayu/*.zip
+          if-no-files-found: error
+          retention-days: 14
