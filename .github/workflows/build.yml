@@ -40,7 +40,8 @@ jobs:
           set -euxo pipefail
           sudo apt-get update
           sudo apt-get install -y btrfs-progs zstd
-          grep btrfs /proc/filesystems
+          sudo modprobe btrfs || true
+          grep btrfs /proc/filesystems || true
           sudo mkdir -p /mnt/build
           sudo truncate -s 170G /mnt/volt-btrfs.img
           sudo mkfs.btrfs -f /mnt/volt-btrfs.img
