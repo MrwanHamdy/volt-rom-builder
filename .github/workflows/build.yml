@@ -43,7 +43,8 @@ jobs:
           sudo modprobe btrfs || true
           grep btrfs /proc/filesystems || true
           sudo mkdir -p /mnt/build
-          sudo truncate -s 170G /mnt/volt-btrfs.img
+          FREE=$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)
+          sudo truncate -s $((FREE-10))G /mnt/volt-btrfs.img
           sudo mkfs.btrfs -f /mnt/volt-btrfs.img
           sudo mount -o loop,compress=zstd:1,noatime /mnt/volt-btrfs.img /mnt/build
           sudo chmod 777 /mnt/build
@@ -60,7 +61,9 @@ jobs:
           mkdir -p /mnt/build/resume
           gh release download "$RESUME_TAG" --dir /mnt/build/resume
           ls -lah /mnt/build/resume
-          cat /mnt/build/resume/volt-out.tar.zst.part-* | tar -I zstd -xf - -C /mnt/build
+          test -f /mnt/build/resume/COMPLETE
+          cat /mnt/build/resume/volt-out.tar.zst.part-* | sudo tar --numeric-owner -I zstd -xpf - -C /mnt/build
+          sudo chown root:root /mnt/build /mnt/build/arrow
           rm -rf /mnt/build/resume
           df -h /mnt/build
           ls /mnt/build/arrow/out/target/product/vayu/ || true
@@ -72,6 +75,8 @@ jobs:
             -v /mnt/build:/build \
             -v "$GITHUB_WORKSPACE:/builder:ro" \
             -e DEBIAN_FRONTEND=noninteractive \
+            -e USER=root \
+            -e RESUME_TAG="$RESUME_TAG" \
             ubuntu:20.04 bash -euxo pipefail -c '
             apt-get update
             apt-get install -y --no-install-recommends \
@@ -80,7 +85,7 @@ jobs:
               lib32ncurses5-dev lib32readline-dev lib32z1-dev liblz4-tool \
               libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev libxml2 \
               libxml2-utils lzop openjdk-8-jdk pngcrush python3 python-is-python3 rsync \
-              schedtool squashfs-tools unzip xsltproc zip zlib1g-dev
+              schedtool squashfs-tools cpio fontconfig unzip xsltproc zip zlib1g-dev
             echo "=== Tool check ==="
             java -version
             python3 --version
@@ -130,6 +135,11 @@ jobs:
             apply_patch device-wifi.patch device/xiaomi/vayu
             echo "=== Patch check: negative offsets ==="
             grep -n "high_fps" device/xiaomi/vayu/properties/default.mk
+            sed -i -E '/"min_odr"/,/"data"/ s/("data":[[:space:]]*)"20"/\1"200"/' vendor/xiaomi/vayu/proprietary/vendor/etc/sensors/config/sm8150_lsm6dso_0.json
+            grep -A2 min_odr vendor/xiaomi/vayu/proprietary/vendor/etc/sensors/config/sm8150_lsm6dso_0.json | head -5
+            if [ -n "$RESUME_TAG" ]; then
+              find . \( -path ./out -o -name .repo -o -name .git \) -prune -o -exec touch -h -d @1640995200 {} +
+            fi
             export WITH_GMS=false
             export ARROW_GAPPS=false
             set +u
@@ -147,7 +157,7 @@ jobs:
             set -e
             echo "BUILD_RC=$rc" > /build/build_rc.txt
             ls -lah out/target/product/vayu/*.zip || true
-            if [ "$rc" = "124" ]; then echo "Build hit 4.5h limit, checkpoint will be saved"; exit 0; fi
+            if [ "$rc" = "124" ]; then echo "::warning::ROM not finished, checkpoint will be saved"; exit 0; fi
             exit $rc
             '
 
@@ -183,10 +193,9 @@ jobs:
             exit 0
           fi
           cd /mnt/build
-          sudo find arrow -mindepth 1 -maxdepth 1 ! -name out -exec rm -rf {} +
-          mkdir -p checkpoint
-          sudo tar -I "zstd -1 -T0" -cf - arrow/out | split -b 1900M - checkpoint/volt-out.tar.zst.part-
-          ls -lah checkpoint/
-          TAG="volt-out-${{ github.run_id }}-1"
-          gh release create "$TAG" checkpoint/* --draft --title "$TAG" --notes "VOLT checkpoint from run ${{ github.run_id }}. Resume with resume_tag=$TAG"
+          TAG="volt-out-${{ github.run_id }}-${{ github.run_attempt }}"
+          gh release create "$TAG" --draft --title "$TAG" --notes "VOLT checkpoint from run ${{ github.run_id }}. Resume with resume_tag=$TAG"
+          sudo tar --format=posix --numeric-owner -I "zstd -1 -T0" -cf - arrow/out | split -b 1900M -d -a 3 --filter='cat > /tmp/$FILE && for i in 1 2 3; do gh release upload '"$TAG"' /tmp/$FILE --clobber && { rm /tmp/$FILE; exit 0; }; sleep 30; done; exit 1' - volt-out.tar.zst.part-
+          echo ok > /tmp/COMPLETE
+          gh release upload "$TAG" /tmp/COMPLETE
           echo "Checkpoint saved: $TAG"
