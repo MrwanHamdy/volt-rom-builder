@@ -35,9 +35,9 @@ jobs:
 
       - name: Free disk space
         run: |
-          df -h
+          df -h / /mnt /tmp
           sudo docker image prune -af || true
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift /usr/local/share/powershell || true
           df -h
 
       - name: Create btrfs compressed disk
@@ -49,9 +49,9 @@ jobs:
           grep btrfs /proc/filesystems || true
           sudo mkdir -p /mnt/build
           FREE=$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)
-          sudo truncate -s $((FREE-10))G /mnt/volt-btrfs.img
-          sudo mkfs.btrfs -f /mnt/volt-btrfs.img
-          sudo mount -o loop,compress=zstd:1,noatime /mnt/volt-btrfs.img /mnt/build
+          sudo truncate -s $((FREE-4))G /mnt/volt-btrfs.img
+          sudo mkfs.btrfs -m single -d single -f /mnt/volt-btrfs.img
+          sudo mount -o loop,compress=zstd:3,noatime,discard=async /mnt/volt-btrfs.img /mnt/build
           sudo chmod 777 /mnt/build
           mkdir -p /mnt/build/arrow /mnt/build/ccache
           df -h /mnt/build
@@ -63,13 +63,19 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euxo pipefail
-          mkdir -p /mnt/build/resume
-          gh release download "$RESUME_TAG" --dir /mnt/build/resume
-          ls -lah /mnt/build/resume
-          test -f /mnt/build/resume/COMPLETE
-          cat /mnt/build/resume/volt-out.tar.zst.part-* | sudo tar --numeric-owner -I zstd -xpf - -C /mnt/build
+          mkdir -p /tmp/resume
+          gh release download "$RESUME_TAG" --dir /tmp/resume
+          ls -lah /tmp/resume
+          test -f /tmp/resume/COMPLETE
+          echo "=== Checkpoint archive integrity check ==="
+          ls /tmp/resume/*.part-* | sort
+          cat /tmp/resume/*.part-* | zstd -t
+          cat /tmp/resume/*.part-* | tar -I zstd -tf - > /tmp/checkpoint-files.txt
+          wc -l /tmp/checkpoint-files.txt
+          grep -E "arrow/out/\.ninja_(log|deps)$" /tmp/checkpoint-files.txt
+          cat /tmp/resume/*.part-* | sudo tar --numeric-owner -I zstd -xpf - -C /mnt/build
           sudo chown root:root /mnt/build /mnt/build/arrow
-          rm -rf /mnt/build/resume
+          rm -rf /tmp/resume /tmp/checkpoint-files.txt
           df -h /mnt/build
           echo "=== Restored checkpoint proof ==="
           sudo du -sh /mnt/build/arrow/out
@@ -152,13 +158,26 @@ jobs:
             apply_patch 04-build-debloat.patch build/make
             apply_patch 05-device-tree-fm-egypt-tune.patch device/xiaomi/vayu
             apply_patch device-wifi.patch device/xiaomi/vayu
-            echo "=== Patch check: negative offsets ==="
-            grep -n "high_fps" device/xiaomi/vayu/properties/default.mk
+            echo "=== Patch check: display timing and closed timers ==="
+            grep -nE "surface_flinger|high_fps|enable_advanced|early_.*phase" device/xiaomi/vayu/properties/default.mk
+            echo "=== Patch check: refresh lock and scan switches ==="
+            grep -nE "peak_refresh_rate|min_refresh_rate|low_power_refresh_rate|wifi_scan_always_enabled|ble_scan_always_enabled|wifi_networks_available_notification_on|network_recommendations_enabled" device/xiaomi/vayu/rootdir/bin/voltx5_tune.sh
+            echo "=== Patch check: Wi-Fi power save closed ==="
+            grep -nE "gEnableImps|gEnableBmps" device/xiaomi/vayu/configs/wifi/WCNSS_qcom_cfg.ini
             sed -i -E "/\"min_odr\"/,/\"data\"/ s/(\"data\":[[:space:]]*)\"20\"/\1\"200\"/" vendor/xiaomi/vayu/proprietary/vendor/etc/sensors/config/sm8150_lsm6dso_0.json
             grep -A2 min_odr vendor/xiaomi/vayu/proprietary/vendor/etc/sensors/config/sm8150_lsm6dso_0.json | head -5
             if [ -n "$RESUME_TAG" ]; then
               find . \( -path ./out -o -name .repo -o -name .git \) -prune -o -exec touch -h -d @1640995200 {} +
             fi
+            echo "=== Disk before freeing repo metadata ==="
+            df -h /build
+            du -sh .repo || true
+            grep -rn "\.repo\|repo manifest" build/make/ vendor/arrow/ device/xiaomi/vayu/ || true
+            rm -rf .repo
+            echo "=== Removing partial dexpreopt temp files ==="
+            find out/soong/.intermediates/art/build/dexpreopt -type f \( -name "*.tmp" -o -empty \) -print -delete 2>/dev/null || true
+            echo "=== Disk after freeing repo metadata ==="
+            df -h /build
             export WITH_GMS=false
             export ARROW_GAPPS=false
             set +u
