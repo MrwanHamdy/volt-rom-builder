@@ -182,9 +182,9 @@ jobs:
             exit 0
           fi
           cd /mnt/build
-          find arrow -mindepth 1 -maxdepth 1 ! -name out -exec rm -rf {} +
+          sudo find arrow -mindepth 1 -maxdepth 1 ! -name out -exec rm -rf {} +
           mkdir -p checkpoint
-          tar -I "zstd -1 -T0" -cf - arrow/out | split -b 1900M - checkpoint/volt-out.tar.zst.part-
+          sudo tar -I "zstd -1 -T0" -cf - arrow/out | split -b 1900M - checkpoint/volt-out.tar.zst.part-
           ls -lah checkpoint/
           TAG="volt-out-${{ github.run_id }}-1"
           gh release create "$TAG" checkpoint/* --draft --title "$TAG" --notes "VOLT checkpoint from run ${{ github.run_id }}. Resume with resume_tag=$TAG"
