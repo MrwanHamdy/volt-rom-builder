@@ -135,7 +135,7 @@ jobs:
             apply_patch device-wifi.patch device/xiaomi/vayu
             echo "=== Patch check: negative offsets ==="
             grep -n "high_fps" device/xiaomi/vayu/properties/default.mk
-            sed -i -E '/"min_odr"/,/"data"/ s/("data":[[:space:]]*)"20"/\1"200"/' vendor/xiaomi/vayu/proprietary/vendor/etc/sensors/config/sm8150_lsm6dso_0.json
+            sed -i -E "/\"min_odr\"/,/\"data\"/ s/(\"data\":[[:space:]]*)\"20\"/\1\"200\"/" vendor/xiaomi/vayu/proprietary/vendor/etc/sensors/config/sm8150_lsm6dso_0.json
             grep -A2 min_odr vendor/xiaomi/vayu/proprietary/vendor/etc/sensors/config/sm8150_lsm6dso_0.json | head -5
             if [ -n "$RESUME_TAG" ]; then
               find . \( -path ./out -o -name .repo -o -name .git \) -prune -o -exec touch -h -d @1640995200 {} +
