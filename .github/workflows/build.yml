@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       resume_tag:
-        description: "Optional release tag to resume from (ccache/source archive)"
+        description: "Checkpoint release tag to resume from (empty = fresh)"
         required: false
         default: ""
         type: string
@@ -31,43 +31,39 @@ jobs:
       - name: Free disk space
         run: |
           df -h
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           sudo docker image prune -af || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h
 
       - name: Create btrfs compressed disk
         run: |
           set -euxo pipefail
           sudo apt-get update
-          sudo apt-get install -y btrfs-progs
-          sudo mkdir -p /mnt/build /mnt/volt
-          # Sparse image on the runner disk, mounted as compressed btrfs.
-          sudo truncate -s 110G /mnt/volt-btrfs.img
+          sudo apt-get install -y btrfs-progs zstd
+          grep btrfs /proc/filesystems
+          sudo mkdir -p /mnt/build
+          sudo truncate -s 170G /mnt/volt-btrfs.img
           sudo mkfs.btrfs -f /mnt/volt-btrfs.img
-          sudo mount -o loop,compress=zstd:3,noatime /mnt/volt-btrfs.img /mnt/build
+          sudo mount -o loop,compress=zstd:1,noatime /mnt/volt-btrfs.img /mnt/build
           sudo chmod 777 /mnt/build
           mkdir -p /mnt/build/arrow /mnt/build/ccache
           df -h /mnt/build
-          mount | grep /mnt/build
 
-      - name: Restore resume archive if requested
+      - name: Restore checkpoint if requested
         if: ${{ inputs.resume_tag != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euxo pipefail
-          echo "Resuming from tag: $RESUME_TAG"
           mkdir -p /mnt/build/resume
-          gh release download "$RESUME_TAG" --dir /mnt/build/resume || echo "No release assets found for $RESUME_TAG; continuing with a fresh sync."
-          ls -lah /mnt/build/resume || true
-          for archive in /mnt/build/resume/*.tar.zst /mnt/build/resume/*.tar.gz /mnt/build/resume/*.tgz; do
-            [ -e "$archive" ] || continue
-            echo "Extracting $archive"
-            tar -xf "$archive" -C /mnt/build || true
-          done
+          gh release download "$RESUME_TAG" --dir /mnt/build/resume
+          ls -lah /mnt/build/resume
+          cat /mnt/build/resume/volt-out.tar.zst.part-* | tar -I zstd -xf - -C /mnt/build
+          rm -rf /mnt/build/resume
           df -h /mnt/build
+          ls /mnt/build/arrow/out/target/product/vayu/ || true
 
-      - name: Sync and build in Ubuntu 20.04 container
+      - name: Sync, patch and build in Ubuntu 20.04 container (build max 5h)
         run: |
           set -euxo pipefail
           docker run --rm --privileged \
@@ -78,54 +74,104 @@ jobs:
             -e CCACHE_DIR=/build/ccache \
             -e CCACHE_EXEC=/usr/bin/ccache \
             ubuntu:20.04 bash -euxo pipefail -c '
-              apt-get update
-              apt-get install -y --no-install-recommends \
-                bc bison build-essential ca-certificates ccache curl flex \
-                g++-multilib gcc-multilib git gnupg gperf imagemagick \
-                lib32ncurses5-dev lib32readline-dev lib32z1-dev liblz4-tool \
-                libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev libxml2 \
-                libxml2-utils lzop openjdk-8-jdk pngcrush python3 rsync \
-                schedtool squashfs-tools unzip xsltproc zip zlib1g-dev
-              echo "=== Tool check ==="
-              java -version
-              python3 --version
-              git --version
-              gcc --version | head -1
-              ccache --version | head -1
-              curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
-              chmod a+x /usr/local/bin/repo
-              repo version
-              git config --global user.name "VOLT Builder"
-              git config --global user.email "volt-builder@localhost"
-              git config --global color.ui false
-              mkdir -p /build/arrow /build/ccache
-              cd /build/arrow
-              if [ ! -d .repo ]; then
-                repo init -u https://github.com/ArrowOS/android_manifest.git -b arrow-11.0 --depth=1
-              fi
-              repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune
-              # Non-Go / vanilla build: do not include Google apps.
-              export WITH_GMS=false
-              export ARROW_GAPPS=false
-              export USE_CCACHE=1
-              export CCACHE_DIR=/build/ccache
-              ccache -M 20G || true
-              . build/envsetup.sh
-              lunch arrow_vayu-userdebug
-              m bacon -j"$(nproc)"
-              ls -lah out/target/product/vayu/*.zip
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              bc bison build-essential ca-certificates ccache curl flex \
+              g++-multilib gcc-multilib git gnupg gperf imagemagick \
+              lib32ncurses5-dev lib32readline-dev lib32z1-dev liblz4-tool \
+              libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev libxml2 \
+              libxml2-utils lzop openjdk-8-jdk pngcrush python3 rsync \
+              schedtool squashfs-tools unzip xsltproc zip zlib1g-dev
+            echo "=== Tool check ==="
+            java -version
+            python3 --version
+            git --version
+            gcc --version | head -1
+            ccache --version | head -1
+            ldconfig -p | grep libncurses.so.5
+            curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+            chmod a+x /usr/local/bin/repo
+            repo version
+            git config --global user.name "VOLT Builder"
+            git config --global user.email "volt-builder@localhost"
+            git config --global color.ui false
+            mkdir -p /build/arrow /build/ccache
+            cd /build/arrow
+            if [ ! -d .repo ]; then
+              repo init -u https://github.com/ArrowOS/android_manifest.git -b arrow-11.0 --depth=1
+            fi
+            repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune
+            echo "=== Applying VOLT patches ==="
+            mkdir -p /tmp/patches
+            tar -xzf /builder/volt-patches.tar.gz -C /tmp/patches
+            apply_patch() {
+              echo "--- $1 -> $2"
+              git -C "$2" apply --check "/tmp/patches/$1"
+              git -C "$2" apply "/tmp/patches/$1"
+            }
+            apply_patch 01-frameworks-gamesprops-signalx.patch frameworks/base
+            apply_patch frameworks-systemui.patch frameworks/base
+            apply_patch dialer.patch packages/apps/Dialer
+            apply_patch settings.patch packages/apps/Settings
+            apply_patch 03-vendor-arrow-debloat.patch vendor/arrow
+            apply_patch 04-build-debloat.patch build/make
+            apply_patch 05-device-tree-fm-egypt-tune.patch device/xiaomi/vayu
+            apply_patch device-wifi.patch device/xiaomi/vayu
+            echo "=== Patch check: negative offsets ==="
+            grep -n "high_fps" device/xiaomi/vayu/properties/default.mk
+            export WITH_GMS=false
+            export ARROW_GAPPS=false
+            export USE_CCACHE=1
+            export CCACHE_DIR=/build/ccache
+            ccache -M 20G || true
+            set +u
+            . build/envsetup.sh
+            lunch arrow_vayu-userdebug
+            set +e
+            timeout -k 60 18000 make -j"$(nproc)" bacon
+            rc=$?
+            set -e
+            echo "BUILD_RC=$rc" > /build/build_rc.txt
+            ls -lah out/target/product/vayu/*.zip || true
+            if [ "$rc" = "124" ]; then echo "Build hit 5h limit, checkpoint will be saved"; exit 0; fi
+            exit $rc
             '
 
       - name: Show build output
         if: always()
         run: |
           df -h /mnt/build || true
-          ls -lah /mnt/build/arrow/out/target/product/vayu/ || true
+          cat /mnt/build/build_rc.txt || true
+          ls -lah /mnt/build/arrow/out/target/product/vayu/*.zip || true
 
       - name: Upload ROM artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: VOLT-ArrowOS11-nonGo-vayu
           path: /mnt/build/arrow/out/target/product/vayu/*.zip
-          if-no-files-found: error
+          if-no-files-found: ignore
           retention-days: 14
+
+      - name: Save checkpoint if ROM not finished
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          if ls /mnt/build/arrow/out/target/product/vayu/*.zip >/dev/null 2>&1; then
+            echo "ROM finished, no checkpoint needed"
+            exit 0
+          fi
+          if [ ! -d /mnt/build/arrow/out ]; then
+            echo "No out/ to checkpoint"
+            exit 0
+          fi
+          cd /mnt/build
+          find arrow -mindepth 1 -maxdepth 1 ! -name out -exec rm -rf {} +
+          mkdir -p checkpoint
+          tar -I "zstd -1 -T0" -cf - arrow/out | split -b 1900M - checkpoint/volt-out.tar.zst.part-
+          ls -lah checkpoint/
+          TAG="volt-out-${{ github.run_id }}-1"
+          gh release create "$TAG" checkpoint/* --draft --title "$TAG" --notes "VOLT checkpoint from run ${{ github.run_id }}. Resume with resume_tag=$TAG"
+          echo "Checkpoint saved: $TAG"
