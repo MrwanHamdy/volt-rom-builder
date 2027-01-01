@@ -142,12 +142,12 @@ jobs:
             python --version
           lunch arrow_vayu-userdebug
             set +e
-            timeout -k 60 18000 make -j"$(nproc)" bacon
+            timeout -k 60 16200 make -j"$(nproc)" bacon
             rc=$?
             set -e
             echo "BUILD_RC=$rc" > /build/build_rc.txt
             ls -lah out/target/product/vayu/*.zip || true
-            if [ "$rc" = "124" ]; then echo "Build hit 5h limit, checkpoint will be saved"; exit 0; fi
+            if [ "$rc" = "124" ]; then echo "Build hit 4.5h limit, checkpoint will be saved"; exit 0; fi
             exit $rc
             '
 
