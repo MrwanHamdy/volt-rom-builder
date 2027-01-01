@@ -54,6 +54,7 @@ jobs:
         if: ${{ inputs.resume_tag != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euxo pipefail
           mkdir -p /mnt/build/resume
@@ -142,7 +143,7 @@ jobs:
             python --version
           lunch arrow_vayu-userdebug
             set +e
-            timeout -k 60 16200 make -j"$(nproc)" bacon
+            timeout -k 60 16200 build/soong/soong_ui.bash --make-mode -j"$(nproc)" bacon
             rc=$?
             set -e
             echo "BUILD_RC=$rc" > /build/build_rc.txt
@@ -171,6 +172,7 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euxo pipefail
           if ls /mnt/build/arrow/out/target/product/vayu/*.zip >/dev/null 2>&1; then
