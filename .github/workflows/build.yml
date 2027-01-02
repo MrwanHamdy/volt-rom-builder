@@ -37,7 +37,7 @@ jobs:
         run: |
           df -h / /mnt /tmp
           sudo docker image prune -af || true
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift /usr/local/share/powershell || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium /opt/microsoft /usr/share/miniconda /usr/local/lib/node_modules /opt/az /usr/share/az_* || true
           df -h
 
       - name: Create btrfs compressed disk
@@ -49,7 +49,9 @@ jobs:
           grep btrfs /proc/filesystems || true
           sudo mkdir -p /mnt/build
           FREE=$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)
-          sudo truncate -s $((FREE-4))G /mnt/volt-btrfs.img
+          echo "Free on /mnt before btrfs image: ${FREE}G"
+          test "$FREE" -ge 100
+          sudo truncate -s $((FREE-2))G /mnt/volt-btrfs.img
           sudo mkfs.btrfs -m single -d single -f /mnt/volt-btrfs.img
           sudo mount -o loop,compress=zstd:3,noatime,discard=async /mnt/volt-btrfs.img /mnt/build
           sudo chmod 777 /mnt/build
