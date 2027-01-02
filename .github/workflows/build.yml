@@ -160,8 +160,10 @@ jobs:
             apply_patch 04-build-debloat.patch build/make
             apply_patch 05-device-tree-fm-egypt-tune.patch device/xiaomi/vayu
             apply_patch device-wifi.patch device/xiaomi/vayu
-            echo "=== Patch check: display timing and closed timers ==="
+            echo "=== Patch check: display timing and stock timers ==="
             grep -nE "surface_flinger|high_fps|enable_advanced|early_.*phase" device/xiaomi/vayu/properties/default.mk
+            echo "=== Patch check: heap 256/512 ==="
+            grep -nE "heapgrowthlimit|heapsize" device/xiaomi/vayu/device.mk device/xiaomi/vayu/libinit/init_vayu.cpp
             echo "=== Patch check: refresh lock and scan switches ==="
             grep -nE "peak_refresh_rate|min_refresh_rate|low_power_refresh_rate|wifi_scan_always_enabled|ble_scan_always_enabled|wifi_networks_available_notification_on|network_recommendations_enabled" device/xiaomi/vayu/rootdir/bin/voltx5_tune.sh
             echo "=== Patch check: Wi-Fi power save closed ==="
